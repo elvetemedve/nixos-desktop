@@ -297,5 +297,37 @@ tested, what is still open and what Wayland rules out is in
   its luma plane only, and one with any bind flag but shader resource is
   still refused. Applies under X11 and Wayland alike.
 
+- `dxgi-swapchain-device-factory-output.patch` — `dlls/dxgi/device.c`.
+  A D3D11 swapchain keeps the wined3d output of the window's monitor, and
+  Wine 11.21 looked it up through the factory the swapchain is made
+  through, while the swapchain holds a reference only to the factory of its
+  device's adapter. VirtualDJ makes its swapchains through a factory of its
+  own and releases it straight away, which frees that factory's outputs;
+  each swapchain then read the freed output for the gamma ramp when it was
+  released, which showed as `CreateDCW no driver found for L"…"` with heap
+  garbage for a name. The output is now looked up through the device's
+  factory. Upstream has the same code; not filed yet. Covered by the
+  `dxgi-vdj` check below: without the patch, its heap checking turns the
+  stale read into a crash in `CreateDCW` when the first swapchain is
+  released.
+
+## Tests
+
+These patches add tests and nothing else. They are built into the test
+executables (`dxgi-tests` in `flake.nix`), never into a DLL, so a test can be
+changed without rebuilding any part of Wine. `mkWineTest` runs one test file
+against the `wine-vdj` build in the Nix build sandbox: a new prefix, Xvfb
+and Mesa's software OpenGL, so no GPU, screen or sound device is touched,
+and `WINEDEBUG=warn+heap`, which fills freed memory with `0xfeeefeee`. A
+check fails on a failed or skipped test, on a test that ran nothing, and on
+any `err:` line, since a read of freed memory often shows only there.
+
+- `dxgi-tests-vdj.patch` — new `dlls/dxgi/tests/vdj.c`, `Makefile.in`. The
+  dxgi calls VirtualDJ makes, made the way it makes them, where `dxgi.c`
+  does not cover them: swapchains made through a factory that is released
+  straight away, a window's new swapchain made before the old one goes.
+  Run as the `dxgi-vdj` check:
+  `nix build path:/etc/nixos#checks.x86_64-linux.wine-vdj-dxgi`.
+
 Delete a patch from `flake.nix`'s `patches` list once its fix lands in
 upstream Wine and the pinned `wine-src` moves past it.

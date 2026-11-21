@@ -93,5 +93,11 @@
         inherit specialArgs;
       };
     };
+
+    # wine-vdj's tests, built here so they use this flake's nixpkgs and so
+    # the Wine already in the store, not a Wine of their own.
+    checks.x86_64-linux = {
+      wine-vdj-dxgi = wine-vdj.checks.x86_64-linux.dxgi;
+    };
   };
 }

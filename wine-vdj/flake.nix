@@ -22,8 +22,9 @@
     owned-window positions and stacking, and monitor names), are built into
     winewayland.so alone, one
     implementing IDXGIOutput::WaitForVBlank so VirtualDJ's frame limiter
-    works, and one of the two that let two Direct3D devices share a texture,
-    into dxgi.dll alone, three (the other of those two, one which keeps a
+    works, one of the two that let two Direct3D devices share a texture,
+    and one which keeps a swapchain from reading the freed outputs of a
+    factory the application has released, into dxgi.dll alone, three (the other of those two, one which keeps a
     fault VirtualDJ catches from leaving the wined3d lock held, and one for
     NV12 textures on the OpenGL renderer) into d3d11.dll alone, and
     one, which reports a monitor's own name, into win32u.so alone, and one
@@ -31,6 +32,8 @@
     (DJ.Studio's main screen went black after the screen was off) into
     winex11.so alone. All five are swapped into the full build, so
     they do not need a full Wine rebuild of their own.
+    `checks` runs tests of the calls VirtualDJ makes against this Wine, in
+    the build sandbox (see patches/README.md, "Tests").
     PipeASIO (https://github.com/M0n7y5/pipeasio) provides a low-latency
     ASIO-to-PipeWire audio driver, built here against this same Wine so its
     winelib PE/unix split stays ABI-consistent with it.
@@ -154,7 +157,8 @@
       # DLL, and the import libraries it links against on the way.
       dxgiPatches = [
         ./patches/dxgi-output-waitforvblank.patch
-      ./patches/dxgi-shared-handle.patch
+        ./patches/dxgi-shared-handle.patch
+        ./patches/dxgi-swapchain-device-factory-output.patch
       ];
 
       dxgi = wine-base.overrideAttrs (old: {
@@ -171,6 +175,36 @@
           runHook preInstall
           install -Dm644 dlls/dxgi/x86_64-windows/dxgi.dll \
             $out/lib/wine/x86_64-windows/dxgi.dll
+          runHook postInstall
+        '';
+
+        postInstall = "";
+      });
+
+      # Patches that add tests and nothing else. They go into the test
+      # executables below and never into a DLL, so a new or changed test
+      # rebuilds no part of Wine.
+      dxgiTestPatches = [
+        ./patches/dxgi-tests-vdj.patch
+      ];
+
+      # dxgi_test.exe, Wine's dxgi tests plus dxgiTestPatches, built the
+      # same way as dxgi.dll above. It is run against a Wine build by
+      # mkWineTest further down.
+      dxgi-tests = wine-base.overrideAttrs (old: {
+        name = "wine-dxgi-tests-${wineVersion}";
+        patches = old.patches ++ dxgiTestPatches;
+
+        buildPhase = ''
+          runHook preBuild
+          make -j$NIX_BUILD_CORES dlls/dxgi/tests/x86_64-windows/dxgi_test.exe
+          runHook postBuild
+        '';
+
+        installPhase = ''
+          runHook preInstall
+          install -Dm644 dlls/dxgi/tests/x86_64-windows/dxgi_test.exe \
+            $out/bin/dxgi_test.exe
           runHook postInstall
         '';
 
@@ -330,6 +364,60 @@
           "$out/lib/wine/x86_64-windows/d3d11.dll"
       '';
 
+      # Runs one test file of a Wine test executable against a Wine build,
+      # inside the Nix build sandbox: a new prefix, Xvfb for the display and
+      # Mesa's software renderer for OpenGL, so none of the machine's GPUs,
+      # screens or sound devices is involved.
+      #
+      # WINEDEBUG=warn+heap makes Wine's heap check itself and fill freed
+      # memory with 0xfeeefeee. A read of freed memory often shows only in
+      # what Wine logs, not in any result a test can check, so the check
+      # fails on any err: line, as well as on a failed or skipped test or a
+      # test that ran nothing.
+      mkWineTest = { name, wine, exe, test }:
+        pkgs.runCommand "wine-test-${name}" {
+          nativeBuildInputs = [ pkgs.xvfb-run ];
+        } ''
+          export HOME=$TMPDIR WINEPREFIX=$TMPDIR/prefix
+          # No Mono or Gecko installers: there is no network to fetch them.
+          export WINEDLLOVERRIDES="mscoree,mshtml="
+          # /run/opengl-driver is not in the sandbox; point libglvnd at Mesa.
+          export LD_LIBRARY_PATH=${pkgs.mesa}/lib
+          export __GLX_VENDOR_LIBRARY_NAME=mesa
+          export __EGL_VENDOR_LIBRARY_FILENAMES=${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json
+
+          xvfb-run -a -s "-screen 0 1280x1024x24" ${pkgs.writeShellScript "run-wine-test" ''
+            WINEDEBUG=-all ${wine}/bin/wineboot -i > wineboot.log 2>&1
+            WINEDEBUG=warn+heap ${wine}/bin/wine ${exe} ${test} > test.log 2>&1
+            echo $? > status
+            ${wine}/bin/wineserver -k
+            exit 0
+          ''}
+
+          # The test's own lines end in CRLF, Wine's debug lines in LF.
+          tr -d '\r' < test.log > test.txt
+          cat test.txt
+          summary='.*:${test}:.* ([0-9]+) tests executed \(.*, ([0-9]+) failures?\), ([0-9]+) skipped\.'
+          executed=$(sed -nE "s/$summary/\1/p" test.txt)
+          failures=$(sed -nE "s/$summary/\2/p" test.txt)
+          skipped=$(sed -nE "s/$summary/\3/p" test.txt)
+
+          problems=""
+          [ "$(cat status)" = 0 ] || problems="$problems exit status $(cat status);"
+          [ -n "$executed" ] && [ "$executed" -gt 0 ] || problems="$problems no tests ran;"
+          [ "''${failures:-1}" = 0 ] || problems="$problems ''${failures:-?} failures;"
+          [ "''${skipped:-1}" = 0 ] || problems="$problems ''${skipped:-?} skipped;"
+          if grep -qE '^[0-9a-f]+:err:' test.txt; then
+            problems="$problems err: lines in the log;"
+          fi
+
+          if [ -n "$problems" ]; then
+            echo "${name}:$problems" >&2
+            exit 1
+          fi
+          cp test.txt $out
+        '';
+
       # Built against wine-base's own winegcc/winebuild/widl, so bumping
       # wine-base above forces a pipeasio rebuild automatically.
       pipeasio = pkgs.stdenv.mkDerivation {
@@ -358,7 +446,8 @@
     in
     {
       packages.${system} = {
-        inherit wine-base winewayland winex11 dxgi d3d11 win32u wine-base-patched pipeasio;
+        inherit wine-base winewayland winex11 dxgi d3d11 win32u wine-base-patched pipeasio
+          dxgi-tests;
 
         # Patched Wine (wine-base-patched, which is wine-base with its
         # rebuilt winewayland.so) with PipeASIO merged into its own lib/wine
@@ -404,6 +493,19 @@
             makeWrapper "${pipeasio}/bin/pipeasio-register" \
               "$out/bin/pipeasio-register" --prefix PATH : "$out/bin"
           '';
+        };
+      };
+
+      # Tests of the call patterns VirtualDJ uses, run against the Wine that
+      # VirtualDJ runs on. Build them through the top-level flake, so they
+      # use the system's nixpkgs and the Wine already in the store:
+      #   nix build path:/etc/nixos#checks.x86_64-linux.wine-vdj-dxgi
+      checks.${system} = {
+        dxgi = mkWineTest {
+          name = "dxgi-vdj";
+          wine = self.packages.${system}.default;
+          exe = "${dxgi-tests}/bin/dxgi_test.exe";
+          test = "vdj";
         };
       };
     };

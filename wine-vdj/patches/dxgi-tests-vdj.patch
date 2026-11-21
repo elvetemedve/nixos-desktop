@@ -1,0 +1,200 @@
+diff -urN a/dlls/dxgi/tests/Makefile.in b/dlls/dxgi/tests/Makefile.in
+--- a/dlls/dxgi/tests/Makefile.in	2026-11-21 13:31:58.274287860 +0100
++++ b/dlls/dxgi/tests/Makefile.in	2026-11-21 13:32:29.750302346 +0100
+@@ -3,4 +3,5 @@
+ EXTRADLLFLAGS = -Wl,--subsystem,console:5.2
+ 
+ SOURCES = \
+-	dxgi.c
++	dxgi.c \
++	vdj.c
+diff -urN a/dlls/dxgi/tests/vdj.c b/dlls/dxgi/tests/vdj.c
+--- a/dlls/dxgi/tests/vdj.c	1970-01-01 01:00:00.000000000 +0100
++++ b/dlls/dxgi/tests/vdj.c	2026-11-21 13:32:21.361742488 +0100
+@@ -0,0 +1,186 @@
++/*
++ * The dxgi calls VirtualDJ makes, made the way it makes them, where the
++ * tests in dxgi.c do not cover them. Some of what goes wrong here cannot be
++ * seen through the API; run with WINEDEBUG=warn+heap, which fills freed
++ * memory with 0xfeeefeee, and look for err: lines as well as test failures.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include "dxgi1_6.h"
++#include "d3d11.h"
++#include "wine/test.h"
++
++static HRESULT (WINAPI *pD3D11CreateDevice)(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver_type,
++        HMODULE swrast, UINT flags, const D3D_FEATURE_LEVEL *feature_levels, UINT levels,
++        UINT sdk_version, ID3D11Device **device, D3D_FEATURE_LEVEL *feature_level,
++        ID3D11DeviceContext **immediate_context);
++
++static ID3D11Device *create_device(void)
++{
++    static const D3D_DRIVER_TYPE driver_types[] =
++    {
++        D3D_DRIVER_TYPE_HARDWARE,
++        D3D_DRIVER_TYPE_WARP,
++        D3D_DRIVER_TYPE_REFERENCE,
++    };
++    ID3D11Device *device;
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(driver_types); ++i)
++    {
++        if (SUCCEEDED(pD3D11CreateDevice(NULL, driver_types[i], NULL, 0, NULL, 0,
++                D3D11_SDK_VERSION, &device, NULL, NULL)))
++            return device;
++    }
++
++    return NULL;
++}
++
++static HWND create_window(void)
++{
++    return CreateWindowA("static", "dxgi_test", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
++            0, 0, 640, 480, NULL, NULL, NULL, NULL);
++}
++
++/* A swapchain made through a factory of its own, which is released as soon
++ * as the swapchain is made. */
++static IDXGISwapChain *create_swapchain_through_own_factory(ID3D11Device *device, HWND window)
++{
++    DXGI_SWAP_CHAIN_DESC desc;
++    IDXGISwapChain *swapchain;
++    IDXGIFactory1 *factory;
++    HRESULT hr;
++
++    hr = CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory);
++    ok(hr == S_OK, "Failed to create a factory, hr %#lx.\n", hr);
++    if (FAILED(hr))
++        return NULL;
++
++    memset(&desc, 0, sizeof(desc));
++    desc.BufferDesc.Width = 640;
++    desc.BufferDesc.Height = 480;
++    desc.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    desc.SampleDesc.Count = 1;
++    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
++    desc.BufferCount = 2;
++    desc.OutputWindow = window;
++    desc.Windowed = TRUE;
++    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
++    hr = IDXGIFactory1_CreateSwapChain(factory, (IUnknown *)device, &desc, &swapchain);
++    ok(hr == S_OK, "Failed to create a swapchain, hr %#lx.\n", hr);
++    IDXGIFactory1_Release(factory);
++
++    return SUCCEEDED(hr) ? swapchain : NULL;
++}
++
++/* VirtualDJ makes its swapchains through a factory of its own, from
++ * CreateDXGIFactory1() rather than from its device's adapter, and releases
++ * that factory while the swapchains are in use. A window's new swapchain is
++ * made before the old one is released. Wine 11.21 kept the wined3d output
++ * of the released factory in the swapchain, and read the output's freed
++ * memory for the gamma ramp when the swapchain went. */
++static void test_swapchain_outlives_factory(void)
++{
++    IDXGISwapChain *swapchain, *old_swapchain = NULL;
++    HWND window, old_window = NULL;
++    DXGI_OUTPUT_DESC output_desc;
++    ID3D11Device *device;
++    IDXGIOutput *output;
++    unsigned int i, j;
++    ULONG refcount;
++    HRESULT hr;
++
++    if (!(device = create_device()))
++    {
++        skip("Failed to create a device.\n");
++        return;
++    }
++
++    for (i = 0; i < 4; ++i)
++    {
++        winetest_push_context("Swapchain %u", i);
++
++        window = create_window();
++        ok(!!window, "Failed to create a window.\n");
++        if (!(swapchain = create_swapchain_through_own_factory(device, window)))
++        {
++            DestroyWindow(window);
++            winetest_pop_context();
++            break;
++        }
++
++        if (old_swapchain)
++        {
++            refcount = IDXGISwapChain_Release(old_swapchain);
++            ok(!refcount, "Got unexpected refcount %lu.\n", refcount);
++            DestroyWindow(old_window);
++        }
++
++        for (j = 0; j < 3; ++j)
++        {
++            hr = IDXGISwapChain_Present(swapchain, 0, 0);
++            ok(hr == S_OK, "Present %u: got unexpected hr %#lx.\n", j, hr);
++        }
++
++        hr = IDXGISwapChain_ResizeBuffers(swapchain, 0, 320, 240, DXGI_FORMAT_UNKNOWN, 0);
++        ok(hr == S_OK, "Failed to resize the buffers, hr %#lx.\n", hr);
++        hr = IDXGISwapChain_Present(swapchain, 0, 0);
++        ok(hr == S_OK, "Present after resize: got unexpected hr %#lx.\n", hr);
++
++        hr = IDXGISwapChain_GetContainingOutput(swapchain, &output);
++        ok(hr == S_OK, "Failed to get the containing output, hr %#lx.\n", hr);
++        if (SUCCEEDED(hr))
++        {
++            hr = IDXGIOutput_GetDesc(output, &output_desc);
++            ok(hr == S_OK, "Failed to get the output description, hr %#lx.\n", hr);
++            ok(output_desc.Monitor == MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
++                    "Got unexpected monitor %p.\n", output_desc.Monitor);
++            IDXGIOutput_Release(output);
++        }
++
++        old_swapchain = swapchain;
++        old_window = window;
++
++        winetest_pop_context();
++    }
++
++    if (old_swapchain)
++    {
++        refcount = IDXGISwapChain_Release(old_swapchain);
++        ok(!refcount, "Got unexpected refcount %lu.\n", refcount);
++        DestroyWindow(old_window);
++    }
++
++    refcount = ID3D11Device_Release(device);
++    ok(!refcount, "Device has %lu references left.\n", refcount);
++}
++
++START_TEST(vdj)
++{
++    HMODULE d3d11_module;
++
++    if (!(d3d11_module = LoadLibraryA("d3d11.dll"))
++            || !(pD3D11CreateDevice = (void *)GetProcAddress(d3d11_module, "D3D11CreateDevice")))
++    {
++        win_skip("D3D11 is not available.\n");
++        return;
++    }
++
++    test_swapchain_outlives_factory();
++
++    FreeLibrary(d3d11_module);
++}
