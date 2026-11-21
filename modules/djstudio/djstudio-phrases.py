@@ -20,6 +20,11 @@ Commands:
   export [FILTER]  replace those songs' remix points in VirtualDJ's
                    database.xml with the cleaned phrases; only a report of
                    what would change, unless --write is given
+Tracks are analysed in parallel, one per CPU (--jobs), and each is
+printed, in path order, as soon as it and those before it are done. A
+track takes about a second of CPU time -- the whole library over an hour
+of it -- so on a terminal a status line on stderr counts the tracks
+meanwhile and estimates the time left.
 
 Cleaning. DJ.Studio's phrases are often not whole 8-bar blocks, and where
 the 8-bar grid lies on either side of an odd one tells which case it is:
@@ -90,19 +95,24 @@ The @NAME@ tokens are substituted by default.nix at build time.
 
 import argparse
 import bisect
+import contextlib
 import glob
 import html
+import itertools
 import json
 import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 
 import numpy as np
 
@@ -128,6 +138,7 @@ LENGTH_NOTE = "not a multiple of 8 bars"
 # stay free for the DJ's own hot cues and saved loops. The "phrases" pad
 # page in ../virtualdj/default.nix (firstCue) must agree.
 FIRST_NUM = 33
+AHEAD = 8  # tracks queued per worker, so a long one keeps the rest busy
 
 SONG_RE = re.compile(r'<Song FilePath="([^"]*)"[^>]*>.*?</Song>', re.S)
 
@@ -658,26 +669,113 @@ def build(rec, st, opts):
     }
 
 
+class Progress:
+    """A status line on stderr, redrawn in place; only on a terminal, so
+    a log or a pipe gets none of it."""
+
+    def __init__(self):
+        self.on = sys.stderr.isatty()
+        self.shown = False
+
+    def show(self, text):
+        if not self.on:
+            return
+        try:  # a terminal of unknown size gives 0
+            width = os.get_terminal_size(sys.stderr.fileno()).columns or 80
+        except OSError:
+            width = 80
+        width -= 1
+        # Cut to the width: a wrapped line would not be redrawn in place.
+        out, used = [], 0
+        for ch in text:
+            used += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+            if used > width:
+                break
+            out.append(ch)
+        sys.stderr.write("\r\033[K" + "".join(out))
+        sys.stderr.flush()
+        self.shown = True
+
+    def clear(self):
+        if self.shown:
+            sys.stderr.write("\r\033[K")
+            sys.stderr.flush()
+            self.shown = False
+
+
+def ignore_sigint():
+    """In a worker: Ctrl-C reaches every process on the terminal, but it
+    is the main one's to handle -- it stops the workers itself -- and an
+    idle worker would print a traceback."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
 def collect(opts):
-    library = load_table(opts.djstudio, "audio-library-table")
-    structures = load_table(opts.djstudio, "track-structures-table")
-    newest = {}
-    for key, rec in library.items():
-        st = structures.get(rec.get("structureKey") or key)
-        if (not st or not st.get("phraseData")
-                or len(st.get("beatData") or []) < 2):
-            continue
-        path = ((rec.get("externalRec") or {}).get("fileLocationPath")
-                or rec.get("name", ""))
-        tag = rec.get("tag") or {}
-        hay = " ".join([path, tag.get("artist", ""), tag.get("title", "")])
-        if opts.filter.lower() not in hay.lower():
-            continue
-        seen = newest.get(path.lower())
-        if seen is None or st["_mtime"] > seen[1]["_mtime"]:
-            newest[path.lower()] = (rec, st)
-    tracks = [build(rec, st, opts) for rec, st in newest.values()]
-    return sorted(tracks, key=lambda t: t["path"].lower())
+    """The matching tracks, in path order, analysed --jobs at a time in
+    worker processes; each is yielded once it and all before it are done.
+    The caller closes it (contextlib.closing) so that the workers stop
+    however it ends."""
+    progress = Progress()
+    pool = None
+    try:
+        progress.show("Reading DJ.Studio's database...")
+        library = load_table(opts.djstudio, "audio-library-table")
+        structures = load_table(opts.djstudio, "track-structures-table")
+        newest = {}
+        for key, rec in library.items():
+            st = structures.get(rec.get("structureKey") or key)
+            if (not st or not st.get("phraseData")
+                    or len(st.get("beatData") or []) < 2):
+                continue
+            path = ((rec.get("externalRec") or {}).get("fileLocationPath")
+                    or rec.get("name", ""))
+            tag = rec.get("tag") or {}
+            hay = " ".join([path, tag.get("artist", ""),
+                            tag.get("title", "")])
+            if opts.filter.lower() not in hay.lower():
+                continue
+            seen = newest.get(path.lower())
+            if seen is None or st["_mtime"] > seen[1]["_mtime"]:
+                newest[path.lower()] = (rec, st)
+        todo = [newest[p] for p in sorted(newest)]
+        jobs = opts.jobs or os.process_cpu_count() or 1
+        pool = ProcessPoolExecutor(jobs, initializer=ignore_sigint)
+        queue = iter(todo)
+        ahead = deque()  # (future, record), in path order
+        running = set()  # submitted, and not yet counted as done
+        done, start = 0, time.monotonic()
+        while True:
+            for rec, st in itertools.islice(queue,
+                                            AHEAD * jobs - len(ahead)):
+                fut = pool.submit(build, rec, st, opts)
+                ahead.append((fut, rec))
+                running.add(fut)
+            if not ahead:
+                break
+            fut, rec = ahead.popleft()  # the next to print
+            while fut in running:  # counting whatever finishes meanwhile
+                left = ""
+                if done:
+                    m, s = divmod(int((time.monotonic() - start) / done
+                                      * (len(todo) - done)), 60)
+                    left = f", {m // 60}:{m % 60:02d}:{s:02d} left"
+                tag = rec.get("tag") or {}
+                progress.show(f'[{done}/{len(todo)}{left}] '
+                              f'{tag.get("artist", "")} - '
+                              f'{tag.get("title", "")}')
+                finished, _ = wait(running, return_when=FIRST_COMPLETED)
+                running -= finished
+                done += len(finished)
+            progress.clear()
+            yield fut.result()
+            sys.stdout.flush()  # a pipe or file sees each track as well
+        pool.shutdown()
+    except BaseException:  # Ctrl-C, an error, or the caller gone: stop now
+        if pool is not None:
+            pool.terminate_workers()
+        raise
+    finally:
+        progress.clear()
 
 
 def fmt_time(t):
@@ -686,19 +784,25 @@ def fmt_time(t):
 
 
 def show(opts):
-    tracks = collect(opts)
-    if opts.json:
-        json.dump(tracks, sys.stdout, indent=2)
-        print()
-        return
-    for t in tracks:
-        bpm = f'{round(t["bpm"], 2):g}' if t["bpm"] else "?"
-        print(f'\n{t["title"]}  ({bpm} BPM)\n  {t["path"]}')
-        print(f'    {"label":<13} {"start":>8} {"bar":>5} {"bars":>6}  notes')
-        for p in t["phrases"]:
-            print(f'    {p["label"]:<13} {fmt_time(p["startTime"]):>8} '
-                  f'{round(p["start"] + 1, 2):>5g} '
-                  f'{round(p["bars"], 2):>6g}  ' + "; ".join(p["notes"]))
+    with contextlib.closing(collect(opts)) as tracks:
+        if opts.json:  # the array a track at a time, laid out as json.dump
+            first = True
+            for t in tracks:
+                sys.stdout.write(("[\n  " if first else ",\n  ")
+                                 + json.dumps(t, indent=2)
+                                 .replace("\n", "\n  "))
+                first = False
+            print("[]" if first else "\n]")
+            return
+        for t in tracks:
+            bpm = f'{round(t["bpm"], 2):g}' if t["bpm"] else "?"
+            print(f'\n{t["title"]}  ({bpm} BPM)\n  {t["path"]}')
+            print(f'    {"label":<13} {"start":>8} {"bar":>5} '
+                  f'{"bars":>6}  notes')
+            for p in t["phrases"]:
+                print(f'    {p["label"]:<13} {fmt_time(p["startTime"]):>8} '
+                      f'{round(p["start"] + 1, 2):>5g} '
+                      f'{round(p["bars"], 2):>6g}  ' + "; ".join(p["notes"]))
 
 
 def remix_pois(phrases):
@@ -767,22 +871,25 @@ def export(opts):
         songs.setdefault(html.unescape(m.group(1)).lower(), m)
 
     edits = []
-    for t in collect(opts):
-        m = songs.get(t["path"].lower())
-        if m is None:
-            print(f'skip  {t["title"]}: not in this database')
-            continue
-        size = re.search(r'FileSize="(\d+)"', m.group(0).split(">", 1)[0])
-        if t["size"] and size and int(size.group(1)) != t["size"]:
-            print(f'skip  {t["title"]}: DJ.Studio analysed a '
-                  f'{t["size"]}-byte file, VirtualDJ has '
-                  f'{size.group(1)} bytes')
-            continue
-        block, removed = rewrite_song(m.group(0), remix_pois(t["phrases"]))
-        edits.append((m.start(), m.end(), block))
-        print(f'song  {t["title"]}: {len(t["phrases"])} remix points'
-              + (f', replacing {len(removed)} ({", ".join(removed)})'
-                 if removed else ""))
+    with contextlib.closing(collect(opts)) as tracks:
+        for t in tracks:
+            m = songs.get(t["path"].lower())
+            if m is None:
+                print(f'skip  {t["title"]}: not in this database')
+                continue
+            head = m.group(0).split(">", 1)[0]
+            size = re.search(r'FileSize="(\d+)"', head)
+            if t["size"] and size and int(size.group(1)) != t["size"]:
+                print(f'skip  {t["title"]}: DJ.Studio analysed a '
+                      f'{t["size"]}-byte file, VirtualDJ has '
+                      f'{size.group(1)} bytes')
+                continue
+            block, removed = rewrite_song(m.group(0),
+                                          remix_pois(t["phrases"]))
+            edits.append((m.start(), m.end(), block))
+            print(f'song  {t["title"]}: {len(t["phrases"])} remix points'
+                  + (f', replacing {len(removed)} ({", ".join(removed)})'
+                     if removed else ""))
 
     if not opts.write:
         print("\nNothing written; add --write to apply.")
@@ -827,6 +934,9 @@ def main():
     common.add_argument("--wineprefix", default=DJSTUDIO_PREFIX,
                         help="DJ.Studio's Wine prefix, to find the audio "
                         "(default: %(default)s)")
+    common.add_argument("-j", "--jobs", type=int, metavar="N",
+                        help="tracks analysed at once (default: one per "
+                        "CPU)")
     common.add_argument("--no-kick", action="store_true",
                         help="skip the kick check after cleaning")
     common.add_argument("--no-shift", action="store_true",
@@ -848,10 +958,19 @@ def main():
     e.add_argument("--write", action="store_true",
                    help="apply the changes instead of only listing them")
     opts = ap.parse_args()
-    if opts.cmd == "show":
-        show(opts)
-    else:
-        export(opts)
+    if opts.jobs is not None and opts.jobs < 1:
+        ap.error("--jobs must be at least 1")
+    try:
+        if opts.cmd == "show":
+            show(opts)
+        else:
+            export(opts)
+    except KeyboardInterrupt:  # a long run cut short: no traceback
+        sys.exit(130)
+    except BrokenPipeError:  # the reader quit early: | head, or less
+        # Python would flush stdout once more on exit, into the same pipe.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
 
 
 if __name__ == "__main__":
