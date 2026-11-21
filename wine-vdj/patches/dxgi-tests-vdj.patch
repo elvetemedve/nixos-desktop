@@ -1,13 +1,14 @@
 diff -urN a/dlls/dxgi/tests/Makefile.in b/dlls/dxgi/tests/Makefile.in
 --- a/dlls/dxgi/tests/Makefile.in	2026-11-21 13:31:58.274287860 +0100
-+++ b/dlls/dxgi/tests/Makefile.in	2026-11-21 13:32:29.750302346 +0100
-@@ -3,4 +3,5 @@
++++ b/dlls/dxgi/tests/Makefile.in	2026-11-21 14:13:57.727783912 +0100
+@@ -3,4 +3,6 @@
  EXTRADLLFLAGS = -Wl,--subsystem,console:5.2
  
  SOURCES = \
 -	dxgi.c
 +	dxgi.c \
-+	vdj.c
++	vdj.c \
++	vdj_stress.c
 diff -urN a/dlls/dxgi/tests/vdj.c b/dlls/dxgi/tests/vdj.c
 --- a/dlls/dxgi/tests/vdj.c	1970-01-01 01:00:00.000000000 +0100
 +++ b/dlls/dxgi/tests/vdj.c	2026-11-21 13:32:21.361742488 +0100
@@ -195,6 +196,462 @@ diff -urN a/dlls/dxgi/tests/vdj.c b/dlls/dxgi/tests/vdj.c
 +    }
 +
 +    test_swapchain_outlives_factory();
++
++    FreeLibrary(d3d11_module);
++}
+diff -urN a/dlls/dxgi/tests/vdj_stress.c b/dlls/dxgi/tests/vdj_stress.c
+--- a/dlls/dxgi/tests/vdj_stress.c	1970-01-01 01:00:00.000000000 +0100
++++ b/dlls/dxgi/tests/vdj_stress.c	2026-11-21 14:12:27.978278482 +0100
+@@ -0,0 +1,452 @@
++/*
++ * A load like VirtualDJ's, for a minute or more: two D3D11 devices, each
++ * drawn and presented from a thread of its own, sharing a texture, while
++ * the main thread opens, hides, replaces and closes windows and swapchains
++ * around them. What it looks for is in the driver rather than in what the
++ * API returns: crashes, heap damage and hangs. Run it with
++ * WINEDEBUG=warn+heap and with glibc's malloc checks, and look for err:
++ * lines as well as test failures. VDJ_STRESS_SECONDS sets how long it runs.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdlib.h>
++#define COBJMACROS
++#include "dxgi1_6.h"
++#include "d3d11.h"
++#include "wine/test.h"
++
++static HRESULT (WINAPI *pD3D11CreateDevice)(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver_type,
++        HMODULE swrast, UINT flags, const D3D_FEATURE_LEVEL *feature_levels, UINT levels,
++        UINT sdk_version, ID3D11Device **device, D3D_FEATURE_LEVEL *feature_level,
++        ID3D11DeviceContext **immediate_context);
++
++/* Failures of one kind are reported this many times, then only counted. */
++#define MAX_REPORTS 10
++
++struct window
++{
++    HWND window;
++    IDXGISwapChain *swapchain;
++};
++
++struct stress
++{
++    ID3D11Device *skin_device, *video_device;
++    ID3D11DeviceContext *skin_context, *video_context;
++
++    /* VirtualDJ's MASTER VIDEO box: the video device draws into a shared
++     * texture, which the skin's device opens and draws from. */
++    ID3D11Texture2D *shared_texture;
++    ID3D11RenderTargetView *shared_rtv;
++    ID3D11Texture2D *shared_copy;
++    ID3D11Texture2D *master_video;
++
++    /* The Visuals window, which the video thread presents to and the main
++     * thread replaces. */
++    CRITICAL_SECTION visuals_cs;
++    struct window visuals;
++
++    LONG stop;
++    LONG video_frames;
++    LONG video_failures;
++    DWORD video_tick;
++};
++
++static ID3D11Device *create_device(ID3D11DeviceContext **context)
++{
++    static const D3D_DRIVER_TYPE driver_types[] =
++    {
++        D3D_DRIVER_TYPE_HARDWARE,
++        D3D_DRIVER_TYPE_WARP,
++        D3D_DRIVER_TYPE_REFERENCE,
++    };
++    ID3D11Device *device;
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(driver_types); ++i)
++    {
++        if (SUCCEEDED(pD3D11CreateDevice(NULL, driver_types[i], NULL, 0, NULL, 0,
++                D3D11_SDK_VERSION, &device, NULL, context)))
++            return device;
++    }
++
++    return NULL;
++}
++
++/* A window with a swapchain made the way VirtualDJ makes its swapchains,
++ * through a factory of its own that is released straight away. */
++static BOOL create_window(struct window *w, ID3D11Device *device, HWND parent, DWORD style,
++        int x, int y, int width, int height)
++{
++    DXGI_SWAP_CHAIN_DESC desc;
++    IDXGIFactory1 *factory;
++    HRESULT hr;
++
++    w->swapchain = NULL;
++    if (!(w->window = CreateWindowA("static", "vdj_stress", style, x, y, width, height,
++            parent, NULL, NULL, NULL)))
++    {
++        ok(0, "Failed to create a window, error %lu.\n", GetLastError());
++        return FALSE;
++    }
++
++    hr = CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory);
++    ok(hr == S_OK, "Failed to create a factory, hr %#lx.\n", hr);
++    if (FAILED(hr))
++    {
++        DestroyWindow(w->window);
++        return FALSE;
++    }
++
++    memset(&desc, 0, sizeof(desc));
++    desc.BufferDesc.Width = width;
++    desc.BufferDesc.Height = height;
++    desc.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    desc.SampleDesc.Count = 1;
++    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
++    desc.BufferCount = 2;
++    desc.OutputWindow = w->window;
++    desc.Windowed = TRUE;
++    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
++    hr = IDXGIFactory1_CreateSwapChain(factory, (IUnknown *)device, &desc, &w->swapchain);
++    ok(hr == S_OK, "Failed to create a swapchain, hr %#lx.\n", hr);
++    IDXGIFactory1_Release(factory);
++    if (FAILED(hr))
++    {
++        DestroyWindow(w->window);
++        return FALSE;
++    }
++
++    return TRUE;
++}
++
++static void destroy_window(struct window *w)
++{
++    ULONG refcount;
++
++    refcount = IDXGISwapChain_Release(w->swapchain);
++    ok(!refcount, "Swapchain has %lu references left.\n", refcount);
++    DestroyWindow(w->window);
++    w->swapchain = NULL;
++    w->window = NULL;
++}
++
++/* Draws a frame, a cleared back buffer, and presents it. Unbinding the back
++ * buffer afterwards is also what hands a shared texture drawn before it on
++ * to the devices that opened it. */
++static HRESULT present_frame(ID3D11Device *device, ID3D11DeviceContext *context,
++        IDXGISwapChain *swapchain, unsigned int frame, UINT interval)
++{
++    float color[4] = {(frame % 64) / 63.0f, 0.25f, 1.0f - (frame % 64) / 63.0f, 1.0f};
++    ID3D11RenderTargetView *rtv;
++    ID3D11Texture2D *buffer;
++    HRESULT hr;
++
++    if (FAILED(hr = IDXGISwapChain_GetBuffer(swapchain, 0, &IID_ID3D11Texture2D, (void **)&buffer)))
++        return hr;
++    hr = ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)buffer, NULL, &rtv);
++    ID3D11Texture2D_Release(buffer);
++    if (FAILED(hr))
++        return hr;
++
++    ID3D11DeviceContext_OMSetRenderTargets(context, 1, &rtv, NULL);
++    ID3D11DeviceContext_ClearRenderTargetView(context, rtv, color);
++    ID3D11DeviceContext_OMSetRenderTargets(context, 0, NULL, NULL);
++    ID3D11RenderTargetView_Release(rtv);
++
++    hr = IDXGISwapChain_Present(swapchain, interval, 0);
++    /* Windows tells a hidden or covered window apart this way; either is
++     * right. */
++    return hr == DXGI_STATUS_OCCLUDED ? S_OK : hr;
++}
++
++static void check_present(HRESULT hr, const char *what, unsigned int frame, LONG *failures)
++{
++    if (hr == S_OK)
++        return;
++    if (InterlockedIncrement(failures) <= MAX_REPORTS)
++        ok(0, "%s, frame %u: present failed, hr %#lx.\n", what, frame, hr);
++}
++
++/* VirtualDJ's video thread: draws the video into the shared texture and
++ * presents the Visuals window, every frame, whatever the main thread does
++ * with that window. */
++static DWORD WINAPI video_thread(void *arg)
++{
++    float color[4] = {0.0f, 0.5f, 0.0f, 1.0f};
++    struct stress *s = arg;
++    unsigned int frame;
++    HRESULT hr;
++
++    for (frame = 0; !InterlockedCompareExchange(&s->stop, 0, 0); ++frame)
++    {
++        color[0] = (frame % 30) / 29.0f;
++        ID3D11DeviceContext_OMSetRenderTargets(s->video_context, 1, &s->shared_rtv, NULL);
++        ID3D11DeviceContext_ClearRenderTargetView(s->video_context, s->shared_rtv, color);
++
++        EnterCriticalSection(&s->visuals_cs);
++        hr = present_frame(s->video_device, s->video_context, s->visuals.swapchain, frame, 1);
++        LeaveCriticalSection(&s->visuals_cs);
++        check_present(hr, "Visuals window", frame, &s->video_failures);
++
++        InterlockedIncrement(&s->video_frames);
++        InterlockedExchange((LONG *)&s->video_tick, GetTickCount());
++    }
++
++    return 0;
++}
++
++static BOOL create_shared_texture(struct stress *s)
++{
++    D3D11_TEXTURE2D_DESC desc;
++    IDXGIResource *resource;
++    HANDLE handle;
++    HRESULT hr;
++
++    desc.Width = 640;
++    desc.Height = 360;
++    desc.MipLevels = 1;
++    desc.ArraySize = 1;
++    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    desc.SampleDesc.Count = 1;
++    desc.SampleDesc.Quality = 0;
++    desc.Usage = D3D11_USAGE_DEFAULT;
++    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++    desc.CPUAccessFlags = 0;
++    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
++    hr = ID3D11Device_CreateTexture2D(s->video_device, &desc, NULL, &s->shared_texture);
++    ok(hr == S_OK, "Failed to create the shared texture, hr %#lx.\n", hr);
++    if (FAILED(hr))
++        return FALSE;
++
++    hr = ID3D11Device_CreateRenderTargetView(s->video_device, (ID3D11Resource *)s->shared_texture,
++            NULL, &s->shared_rtv);
++    ok(hr == S_OK, "Failed to create a view of the shared texture, hr %#lx.\n", hr);
++
++    hr = ID3D11Texture2D_QueryInterface(s->shared_texture, &IID_IDXGIResource, (void **)&resource);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = IDXGIResource_GetSharedHandle(resource, &handle);
++    ok(hr == S_OK, "Failed to get the shared handle, hr %#lx.\n", hr);
++    IDXGIResource_Release(resource);
++    if (FAILED(hr))
++        return FALSE;
++
++    hr = ID3D11Device_OpenSharedResource(s->skin_device, handle, &IID_ID3D11Texture2D,
++            (void **)&s->shared_copy);
++    ok(hr == S_OK, "Failed to open the shared texture, hr %#lx.\n", hr);
++    if (FAILED(hr))
++        return FALSE;
++
++    desc.MiscFlags = 0;
++    hr = ID3D11Device_CreateTexture2D(s->skin_device, &desc, NULL, &s->master_video);
++    ok(hr == S_OK, "Failed to create the skin's video texture, hr %#lx.\n", hr);
++
++    return SUCCEEDED(hr);
++}
++
++static void pump_messages(void)
++{
++    MSG msg;
++
++    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE))
++    {
++        TranslateMessage(&msg);
++        DispatchMessageA(&msg);
++    }
++}
++
++static void test_stress(void)
++{
++    unsigned int frame, picker_hidden_frames = 0, visuals_hidden_frames = 0;
++    unsigned int pickers = 0, previews = 0, visuals = 0;
++    struct window skin, picker = {0}, preview = {0}, new_window;
++    LONG skin_failures = 0, popup_failures = 0;
++    DWORD start, duration, last_check;
++    struct stress s = {0};
++    IDXGIOutput *output;
++    const char *seconds;
++    HANDLE thread;
++    ULONG refcount;
++    HRESULT hr;
++
++    duration = ((seconds = getenv("VDJ_STRESS_SECONDS")) ? atoi(seconds) : 60) * 1000;
++
++    if (!(s.skin_device = create_device(&s.skin_context))
++            || !(s.video_device = create_device(&s.video_context)))
++    {
++        skip("Failed to create the devices.\n");
++        if (s.skin_device)
++        {
++            ID3D11DeviceContext_Release(s.skin_context);
++            ID3D11Device_Release(s.skin_device);
++        }
++        return;
++    }
++
++    ok(create_window(&skin, s.skin_device, NULL, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 960, 540),
++            "Failed to create the skin window.\n");
++    ok(create_window(&s.visuals, s.video_device, NULL, WS_OVERLAPPEDWINDOW | WS_VISIBLE,
++            200, 100, 640, 360), "Failed to create the Visuals window.\n");
++    if (!skin.swapchain || !s.visuals.swapchain || !create_shared_texture(&s))
++        return;
++
++    hr = IDXGISwapChain_GetContainingOutput(skin.swapchain, &output);
++    ok(hr == S_OK, "Failed to get the skin's output, hr %#lx.\n", hr);
++    if (FAILED(hr))
++        return;
++
++    InitializeCriticalSection(&s.visuals_cs);
++    s.video_tick = GetTickCount();
++    thread = CreateThread(NULL, 0, video_thread, &s, 0, NULL);
++    ok(!!thread, "Failed to create the video thread.\n");
++
++    start = last_check = GetTickCount();
++    for (frame = 0; GetTickCount() - start < duration; ++frame)
++    {
++        pump_messages();
++
++        /* The frame limiter. */
++        IDXGIOutput_WaitForVBlank(output);
++
++        ID3D11DeviceContext_CopyResource(s.skin_context, (ID3D11Resource *)s.master_video,
++                (ID3D11Resource *)s.shared_copy);
++        check_present(present_frame(s.skin_device, s.skin_context, skin.swapchain, frame, 0),
++                "Skin", frame, &skin_failures);
++
++        if (preview.swapchain)
++            check_present(present_frame(s.skin_device, s.skin_context, preview.swapchain, frame, 1),
++                    "Preview", frame, &popup_failures);
++        if (picker.swapchain)
++            check_present(present_frame(s.skin_device, s.skin_context, picker.swapchain, frame, 1),
++                    "Picker", frame, &popup_failures);
++
++        /* The Visuals picker opens, and when it closes it is hidden first and
++         * still drawn for a few frames. */
++        if (picker_hidden_frames && !--picker_hidden_frames)
++            destroy_window(&picker);
++        else if (frame % 45 == 0)
++        {
++            if (!picker.swapchain)
++            {
++                if (create_window(&picker, s.skin_device, skin.window, WS_POPUP | WS_VISIBLE,
++                        300, 200, 480, 270))
++                    ++pickers;
++            }
++            else if (!picker_hidden_frames)
++            {
++                ShowWindow(picker.window, SW_HIDE);
++                picker_hidden_frames = 10;
++            }
++        }
++
++        /* A child window of the skin gets a new swapchain, made before the
++         * old one goes. */
++        if (frame % 70 == 35 && create_window(&new_window, s.skin_device, skin.window,
++                WS_CHILD | WS_VISIBLE, 20, 20, 320, 180))
++        {
++            if (preview.swapchain)
++                destroy_window(&preview);
++            preview = new_window;
++            ++previews;
++        }
++
++        /* The Visuals window is replaced while the video thread draws it. */
++        if (frame % 150 == 75 && create_window(&new_window, s.video_device, NULL,
++                WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 100, 640, 360))
++        {
++            struct window old;
++
++            EnterCriticalSection(&s.visuals_cs);
++            old = s.visuals;
++            s.visuals = new_window;
++            LeaveCriticalSection(&s.visuals_cs);
++            destroy_window(&old);
++            ++visuals;
++        }
++
++        /* And hidden for a second now and then, still drawn. */
++        if (visuals_hidden_frames && !--visuals_hidden_frames)
++            ShowWindow(s.visuals.window, SW_SHOWNOACTIVATE);
++        else if (frame % 100 == 50 && !visuals_hidden_frames)
++        {
++            ShowWindow(s.visuals.window, SW_HIDE);
++            visuals_hidden_frames = 60;
++        }
++
++        if (GetTickCount() - last_check >= 1000)
++        {
++            DWORD idle = GetTickCount() - InterlockedCompareExchange((LONG *)&s.video_tick, 0, 0);
++
++            last_check = GetTickCount();
++            ok(idle < 5000, "The video thread has made no frame for %lu ms.\n", idle);
++            if (idle >= 5000)
++                break;
++        }
++    }
++
++    InterlockedExchange(&s.stop, 1);
++    if (thread && WaitForSingleObject(thread, 10000) != WAIT_OBJECT_0)
++    {
++        ok(0, "The video thread did not stop.\n");
++        return;
++    }
++    if (thread)
++        CloseHandle(thread);
++    DeleteCriticalSection(&s.visuals_cs);
++
++    trace("%u skin frames and %ld video frames in %lu ms; %u pickers, %u previews, %u Visuals windows.\n",
++            frame, s.video_frames, GetTickCount() - start, pickers, previews, visuals);
++    ok(frame > 0, "The skin made no frames.\n");
++    ok(s.video_frames > 0, "The video thread made no frames.\n");
++    ok(!skin_failures, "%ld skin frames failed.\n", skin_failures);
++    ok(!popup_failures, "%ld picker or preview frames failed.\n", popup_failures);
++    ok(!s.video_failures, "%ld video frames failed.\n", s.video_failures);
++
++    if (picker.swapchain)
++        destroy_window(&picker);
++    if (preview.swapchain)
++        destroy_window(&preview);
++    destroy_window(&s.visuals);
++    destroy_window(&skin);
++    IDXGIOutput_Release(output);
++
++    ID3D11Texture2D_Release(s.master_video);
++    ID3D11Texture2D_Release(s.shared_copy);
++    ID3D11RenderTargetView_Release(s.shared_rtv);
++    ID3D11Texture2D_Release(s.shared_texture);
++    ID3D11DeviceContext_Release(s.video_context);
++    ID3D11DeviceContext_Release(s.skin_context);
++    refcount = ID3D11Device_Release(s.video_device);
++    ok(!refcount, "The video device has %lu references left.\n", refcount);
++    refcount = ID3D11Device_Release(s.skin_device);
++    ok(!refcount, "The skin's device has %lu references left.\n", refcount);
++}
++
++START_TEST(vdj_stress)
++{
++    HMODULE d3d11_module;
++
++    if (!(d3d11_module = LoadLibraryA("d3d11.dll"))
++            || !(pD3D11CreateDevice = (void *)GetProcAddress(d3d11_module, "D3D11CreateDevice")))
++    {
++        win_skip("D3D11 is not available.\n");
++        return;
++    }
++
++    test_stress();
 +
 +    FreeLibrary(d3d11_module);
 +}

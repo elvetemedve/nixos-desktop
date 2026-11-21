@@ -98,6 +98,8 @@
     # the Wine already in the store, not a Wine of their own.
     checks.x86_64-linux = {
       wine-vdj-dxgi = wine-vdj.checks.x86_64-linux.dxgi;
+      wine-vdj-stress-wayland = wine-vdj.checks.x86_64-linux.stress-wayland;
+      wine-vdj-stress-x11 = wine-vdj.checks.x86_64-linux.stress-x11;
     };
   };
 }

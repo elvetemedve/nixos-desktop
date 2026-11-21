@@ -365,18 +365,48 @@
       '';
 
       # Runs one test file of a Wine test executable against a Wine build,
-      # inside the Nix build sandbox: a new prefix, Xvfb for the display and
+      # inside the Nix build sandbox: a new prefix, a display of its own and
       # Mesa's software renderer for OpenGL, so none of the machine's GPUs,
-      # screens or sound devices is involved.
+      # screens or sound devices is involved. The display is Xvfb for Wine's
+      # X11 driver, or a headless weston for its Wayland driver, which is
+      # what the virtualdj command runs on.
       #
-      # WINEDEBUG=warn+heap makes Wine's heap check itself and fill freed
-      # memory with 0xfeeefeee. A read of freed memory often shows only in
+      # The heaps of both halves of Wine are checked. WINEDEBUG=warn+heap
+      # makes the Windows side's heap check itself and fill freed memory
+      # with 0xfeeefeee; glibc's malloc checks (libc_malloc_debug.so) do the
+      # same for the Linux side, the drivers' heap, and abort the moment
+      # they find it damaged. A read of freed memory often shows only in
       # what Wine logs, not in any result a test can check, so the check
-      # fails on any err: line, as well as on a failed or skipped test or a
-      # test that ran nothing.
-      mkWineTest = { name, wine, exe, test }:
+      # fails on an err: line other than those in allowedErrors, as well as
+      # on a failed or skipped test, a test that ran nothing, a crash, and a
+      # test still running after timeout seconds.
+      mkWineTest = { name, wine, exe, test, display ? "x11", env ? { },
+                     timeout ? 600, allowedErrors ? [ ] }:
+        let
+          inherit (pkgs) lib;
+          # weston has none of these optional protocols; KDE Plasma has
+          # some of them, and the driver logs the missing ones at start.
+          westonErrors = [
+            "err:waylanddrv:wayland_process_init Wayland compositor doesn't support"
+          ];
+          allowed = allowedErrors ++ lib.optionals (display == "wayland") westonErrors;
+          testEnv = lib.concatStringsSep " "
+            (lib.mapAttrsToList (n: v: "${n}=${lib.escapeShellArg (toString v)}") env);
+
+          run = pkgs.writeShellScript "run-wine-test" ''
+            WINEDEBUG=-all ${wine}/bin/wineboot -i > wineboot.log 2>&1
+            env ${testEnv} WINEDEBUG=warn+heap \
+              LD_PRELOAD=${pkgs.glibc}/lib/libc_malloc_debug.so.0 \
+              GLIBC_TUNABLES=glibc.malloc.check=3:glibc.malloc.perturb=165 \
+              timeout ${toString timeout} ${wine}/bin/wine ${exe} ${test} > test.log 2>&1
+            echo $? > status
+            ${wine}/bin/wineserver -k
+            exit 0
+          '';
+        in
+        assert lib.elem display [ "x11" "wayland" ];
         pkgs.runCommand "wine-test-${name}" {
-          nativeBuildInputs = [ pkgs.xvfb-run ];
+          nativeBuildInputs = [ pkgs.xvfb-run pkgs.weston ];
         } ''
           export HOME=$TMPDIR WINEPREFIX=$TMPDIR/prefix
           # No Mono or Gecko installers: there is no network to fetch them.
@@ -385,13 +415,25 @@
           export LD_LIBRARY_PATH=${pkgs.mesa}/lib
           export __GLX_VENDOR_LIBRARY_NAME=mesa
           export __EGL_VENDOR_LIBRARY_FILENAMES=${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json
+          export LIBGL_ALWAYS_SOFTWARE=1
 
-          xvfb-run -a -s "-screen 0 1280x1024x24" ${pkgs.writeShellScript "run-wine-test" ''
-            WINEDEBUG=-all ${wine}/bin/wineboot -i > wineboot.log 2>&1
-            WINEDEBUG=warn+heap ${wine}/bin/wine ${exe} ${test} > test.log 2>&1
-            echo $? > status
-            ${wine}/bin/wineserver -k
-            exit 0
+          ${if display == "x11" then ''
+            xvfb-run -a -s "-screen 0 1920x1080x24" ${run}
+          '' else ''
+            # The Wayland driver is chosen when there is no X display.
+            unset DISPLAY
+            export XDG_RUNTIME_DIR=$TMPDIR/xdg
+            mkdir -m 700 $XDG_RUNTIME_DIR
+            weston --backend=headless --renderer=pixman --socket=wayland-test \
+              --width=1920 --height=1080 --idle-time=0 > weston.log 2>&1 &
+            weston=$!
+            for i in $(seq 100); do
+              [ -S $XDG_RUNTIME_DIR/wayland-test ] && break
+              sleep 0.1
+            done
+            WAYLAND_DISPLAY=wayland-test ${run}
+            kill $weston || true
+            wait $weston || true
           ''}
 
           # The test's own lines end in CRLF, Wine's debug lines in LF.
@@ -403,15 +445,19 @@
           skipped=$(sed -nE "s/$summary/\3/p" test.txt)
 
           problems=""
-          [ "$(cat status)" = 0 ] || problems="$problems exit status $(cat status);"
+          status=$(cat status)
+          [ "$status" = 0 ] || problems="$problems exit status $status;"
+          [ "$status" != 124 ] || problems="$problems still running after ${toString timeout} s;"
           [ -n "$executed" ] && [ "$executed" -gt 0 ] || problems="$problems no tests ran;"
           [ "''${failures:-1}" = 0 ] || problems="$problems ''${failures:-?} failures;"
           [ "''${skipped:-1}" = 0 ] || problems="$problems ''${skipped:-?} skipped;"
-          if grep -qE '^[0-9a-f]+:err:' test.txt; then
-            problems="$problems err: lines in the log;"
-          fi
+          grep -E '^[0-9a-f]+:err:' test.txt \
+            ${lib.concatMapStrings (e: "| grep -vF -e ${lib.escapeShellArg e} ") allowed}> errors.txt || true
+          [ ! -s errors.txt ] || problems="$problems $(wc -l < errors.txt) err: lines in the log;"
 
           if [ -n "$problems" ]; then
+            [ ! -s errors.txt ] || { echo "err: lines not allowed:"; cat errors.txt; }
+            [ ! -e weston.log ] || { echo "weston:"; tail -n 20 weston.log; }
             echo "${name}:$problems" >&2
             exit 1
           fi
@@ -506,6 +552,25 @@
           wine = self.packages.${system}.default;
           exe = "${dxgi-tests}/bin/dxgi_test.exe";
           test = "vdj";
+        };
+
+        # VirtualDJ's load for two minutes, on the Wayland driver it runs on,
+        # and on the X11 driver as a control: a failure on Wayland alone
+        # points at the Wayland driver and its patches.
+        stress-wayland = mkWineTest {
+          name = "stress-wayland";
+          wine = self.packages.${system}.default;
+          exe = "${dxgi-tests}/bin/dxgi_test.exe";
+          test = "vdj_stress";
+          display = "wayland";
+          env.VDJ_STRESS_SECONDS = 120;
+        };
+        stress-x11 = mkWineTest {
+          name = "stress-x11";
+          wine = self.packages.${system}.default;
+          exe = "${dxgi-tests}/bin/dxgi_test.exe";
+          test = "vdj_stress";
+          env.VDJ_STRESS_SECONDS = 120;
         };
       };
     };

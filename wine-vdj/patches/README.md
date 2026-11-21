@@ -316,18 +316,39 @@ tested, what is still open and what Wayland rules out is in
 These patches add tests and nothing else. They are built into the test
 executables (`dxgi-tests` in `flake.nix`), never into a DLL, so a test can be
 changed without rebuilding any part of Wine. `mkWineTest` runs one test file
-against the `wine-vdj` build in the Nix build sandbox: a new prefix, Xvfb
-and Mesa's software OpenGL, so no GPU, screen or sound device is touched,
-and `WINEDEBUG=warn+heap`, which fills freed memory with `0xfeeefeee`. A
-check fails on a failed or skipped test, on a test that ran nothing, and on
-any `err:` line, since a read of freed memory often shows only there.
+against the `wine-vdj` build in the Nix build sandbox: a new prefix, Mesa's
+software OpenGL, and Xvfb for the X11 driver or a headless weston for the
+Wayland driver, so no GPU, screen or sound device is touched. Both heaps
+are checked: `WINEDEBUG=warn+heap` fills the Windows side's freed memory
+with `0xfeeefeee`, and glibc's `libc_malloc_debug.so` checks the Linux
+side's, where the drivers allocate, and aborts when it finds it damaged. A
+check fails on a failed or skipped test, on a test that ran nothing, on a
+crash, on a test still running at its timeout, and on any `err:` line not
+allowed for it, since a read of freed memory often shows only there. On
+weston, the Wayland driver's start-up `err:` lines about optional
+protocols weston lacks are allowed.
 
-- `dxgi-tests-vdj.patch` — new `dlls/dxgi/tests/vdj.c`, `Makefile.in`. The
-  dxgi calls VirtualDJ makes, made the way it makes them, where `dxgi.c`
-  does not cover them: swapchains made through a factory that is released
-  straight away, a window's new swapchain made before the old one goes.
-  Run as the `dxgi-vdj` check:
-  `nix build path:/etc/nixos#checks.x86_64-linux.wine-vdj-dxgi`.
+- `dxgi-tests-vdj.patch` — new `dlls/dxgi/tests/vdj.c`, `vdj_stress.c`,
+  `Makefile.in`.
+  - `vdj.c`: the dxgi calls VirtualDJ makes, made the way it makes them,
+    where `dxgi.c` does not cover them: swapchains made through a factory
+    that is released straight away, a window's new swapchain made before
+    the old one goes. Run as the `dxgi` check:
+    `nix build path:/etc/nixos#checks.x86_64-linux.wine-vdj-dxgi`.
+  - `vdj_stress.c`: a load like VirtualDJ's, for `VDJ_STRESS_SECONDS`. Two
+    D3D11 devices, the skin's and the video's, each drawn and presented
+    from a thread of its own; the video device draws into a texture the
+    skin's device opens (MASTER VIDEO); the skin is paced by
+    `WaitForVBlank`. Meanwhile the main thread opens, hides and closes a
+    popup (the Visuals picker), gives a child window a new swapchain,
+    replaces the Visuals window while the video thread draws it, and
+    hides it now and then, each new swapchain made before the old one
+    goes. It looks for crashes, heap damage and hangs (the video thread
+    stopping for 5 s) rather than for results. Run on Wayland, as
+    VirtualDJ is, and on X11 as a control:
+    `nix build path:/etc/nixos#checks.x86_64-linux.wine-vdj-stress-wayland`
+    (and `-stress-x11`). One output only: weston's headless backend has
+    no second screen for the TV.
 
 Delete a patch from `flake.nix`'s `patches` list once its fix lands in
 upstream Wine and the pinned `wine-src` moves past it.
