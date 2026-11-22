@@ -174,11 +174,28 @@ let
     args = [ "mcp" ];
   };
 
+  # mcp-nixos (https://mcp-nixos.io/usage#option-5-pi-coding-agent): NixOS,
+  # Home Manager and nixpkgs lookups. The docs run it with `uvx mcp-nixos`;
+  # the nixpkgs package is the same server without the PyPI download at run
+  # time. "lazy" starts it on first use.
+  nixosMcpServer = {
+    command = "/run/current-system/sw/bin/mcp-nixos";
+    lifecycle = "lazy";
+  };
+
   # Pi's default keepRecentTokens is 20000. In a 32K window (the dense 27B at
   # IQ4_XS) compaction then finds nothing to cut: it never starts, and the run
   # ends with "Response was truncated before completion" once the context runs
   # out mid-answer. Harmless at 96K. Keys are Pi's provider/modelId.
   piCompactionOverrides."llama.cpp/${denseId}".keepRecentTokens = 8000;
+
+  # The model new Pi sessions start with. Only the router's first model
+  # (qwen3-coder-30b) loads on startup, so Pi's first request loads this one,
+  # replacing it (--models-max 1).
+  piDefaults = {
+    defaultProvider = "llama.cpp";
+    defaultModel = denseId;
+  };
 in
 {
   # Official NixOS CUDA binary cache. CUDA packages are unfree, so
@@ -190,7 +207,7 @@ in
   };
 
   # llama-server (OpenAI-compatible API + web UI), llama-cli, llama-bench, ...
-  environment.systemPackages = [ llama-cpp qwen-server pi pkgs.rea ];
+  environment.systemPackages = [ llama-cpp qwen-server pi pkgs.rea pkgs.mcp-nixos ];
 
   home-manager.users.${username} = { lib, ... }: {
     # Identical to the copy `rea setup` installs. Pi follows the symlink.
@@ -232,7 +249,11 @@ in
 
         mergePiConfig mcp.json ${json [ "mcpServers" "rea" ]} ${json reaMcpServer}
 
+        mergePiConfig mcp.json ${json [ "mcpServers" "nixos" ]} ${json nixosMcpServer}
+
         mergePiConfig settings.json ${json [ "compaction" "modelOverrides" ]} ${json piCompactionOverrides}
+
+        mergePiConfig settings.json ${json [ ]} ${json piDefaults}
       '';
   };
 }
