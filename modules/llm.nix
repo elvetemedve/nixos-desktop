@@ -141,6 +141,61 @@ let
     '';
   };
 
+  # Prints the surroundings of each regex match in a minified file, where grep
+  # would print the whole file as one line. Windows never overlap, so matches
+  # close together cost no extra output. AFTER counts from the match's start.
+  ctx = pkgs.writeShellApplication {
+    name = "ctx";
+    runtimeInputs = [ pkgs.coreutils pkgs.ripgrep ];
+    text = ''
+      usage="usage: ctx PATTERN FILE [BEFORE=200] [AFTER=400] [MAX=8]"
+      if [ $# -lt 2 ] || [ $# -gt 5 ]; then
+        echo "$usage" >&2
+        exit 2
+      fi
+      pattern=$1 file=$2 before=''${3:-200} after=''${4:-400} max=''${5:-8}
+      if ! [[ "$before$after$max" =~ ^[0-9]+$ ]] || [ ! -f "$file" ]; then
+        echo "$usage" >&2
+        exit 2
+      fi
+
+      # Not rg --replace: it reports wrong offsets after the first match.
+      status=0
+      matches=$(rg --no-config --text --only-matching --byte-offset \
+        --no-filename --no-line-number -e "$pattern" -- "$file" | cut -d: -f1) || status=$?
+      if [ "$status" -eq 1 ]; then
+        echo "ctx: no matches" >&2
+      fi
+      if [ "$status" -ne 0 ]; then
+        exit "$status"
+      fi
+
+      mapfile -t offsets <<< "$matches"
+      echo "''${#offsets[@]} matches"
+
+      shown=0 covered=0
+      for offset in "''${offsets[@]}"; do
+        [ "$offset" -lt "$covered" ] && continue
+        if [ "$shown" -eq "$max" ]; then
+          echo "[stopped at $max windows, rerun with a larger MAX]"
+          break
+        fi
+        start=$(( offset > before ? offset - before : 0 ))
+        start=$(( start > covered ? start : covered ))
+        covered=$(( offset + after ))
+        echo "--- @$offset ---"
+        dd if="$file" iflag=skip_bytes,count_bytes bs=64K status=none \
+          skip="$start" count="$(( covered - start ))" | tr '\000' ' '
+        echo
+        shown=$(( shown + 1 ))
+      done
+    '';
+  };
+
+  # On Pi's PATH so that the model doesn't lose turns on missing commands. As a
+  # suffix, so anything already on the user's PATH wins.
+  piTools = [ ctx pkgs.ripgrep pkgs.jq pkgs.python3 pkgs.unzip pkgs.asar ];
+
   # Pi (https://pi.dev): coding agent with a ~1.5k-token system prompt, which
   # leaves most of the local context window for code. Its built-in llama.cpp
   # provider is enabled by LLAMA_BASE_URL and picks up the model and its context
@@ -153,7 +208,8 @@ let
     postBuild = ''
       wrapProgram $out/bin/pi \
         --set-default LLAMA_BASE_URL http://127.0.0.1:${toString port} \
-        --set-default PI_SKIP_VERSION_CHECK 1
+        --set-default PI_SKIP_VERSION_CHECK 1 \
+        --suffix PATH : ${pkgs.lib.makeBinPath piTools}
     '';
     inherit (pkgs.pi-coding-agent) meta;
   };
@@ -213,6 +269,10 @@ in
     # Identical to the copy `rea setup` installs. Pi follows the symlink.
     home.file.".agents/skills/reverse-engineer-anything".source =
       "${pkgs.rea}/lib/node_modules/rea-agents/skills/reverse-engineer-anything";
+
+    # Tool-use guidance for every Pi session, and the tool output cap.
+    home.file.".pi/agent/AGENTS.md".source = ./pi-agents.md;
+    home.file.".pi/agent/extensions/output-cap.ts".source = ./pi-output-cap.ts;
 
     # Pi's config files stay plain files rather than links into the store,
     # because Pi writes to them (/mcp, `pi mcp add`, its own settings). So only
