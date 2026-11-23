@@ -30,7 +30,10 @@
     one, which reports a monitor's own name, into win32u.so alone, and one
     which keeps a window drawn by another process on its offscreen path
     (DJ.Studio's main screen went black after the screen was off) into
-    winex11.so alone. All five are swapped into the full build, so
+    winex11.so alone, and one which keeps wineserver from reading a freed
+    object when a job's process and the thread waiting on its completion
+    port die together, into wineserver alone. All six are swapped into the
+    full build, so
     they do not need a full Wine rebuild of their own.
     `checks` runs tests of the calls VirtualDJ makes against this Wine, in
     the build sandbox (see patches/README.md, "Tests").
@@ -295,8 +298,33 @@
         postInstall = "";
       });
 
-      # wine-base with winewayland.so, winex11.so, dxgi.dll, d3d11.dll and
-      # win32u.so replaced by the ones built above.
+      # And for wineserver, a program of its own that links no other part of
+      # Wine.
+      serverPatches = [
+        ./patches/server-completion-dead-waiter.patch
+      ];
+
+      wineserver = wine-base.overrideAttrs (old: {
+        name = "wineserver-${wineVersion}";
+        patches = old.patches ++ serverPatches;
+
+        buildPhase = ''
+          runHook preBuild
+          make -j$NIX_BUILD_CORES server/wineserver
+          runHook postBuild
+        '';
+
+        installPhase = ''
+          runHook preInstall
+          install -Dm755 server/wineserver $out/bin/wineserver
+          runHook postInstall
+        '';
+
+        postInstall = "";
+      });
+
+      # wine-base with winewayland.so, winex11.so, dxgi.dll, d3d11.dll,
+      # win32u.so and wineserver replaced by the ones built above.
       #
       # A symlink tree rather than a copy, except where Wine works out its
       # own location: the loader from /proc/self/exe and ntdll.so from the
@@ -362,14 +390,20 @@
         rm "$out/lib/wine/x86_64-windows/d3d11.dll"
         cp ${d3d11}/lib/wine/x86_64-windows/d3d11.dll \
           "$out/lib/wine/x86_64-windows/d3d11.dll"
+
+        rm "$out/bin/wineserver"
+        cp ${wineserver}/bin/wineserver "$out/bin/wineserver"
       '';
 
       # Runs one test file of a Wine test executable against a Wine build,
       # inside the Nix build sandbox: a new prefix, a display of its own and
       # Mesa's software renderer for OpenGL, so none of the machine's GPUs,
       # screens or sound devices is involved. The display is Xvfb for Wine's
-      # X11 driver, or a headless weston for its Wayland driver, which is
-      # what the virtualdj command runs on.
+      # X11 driver, or for its Wayland driver, which is what the virtualdj
+      # command runs on, a headless weston or KWin with virtual outputs.
+      # Only KWin has more than one output or a fractional scale: screens
+      # gives their size, the same for all, and each output's scale and
+      # position, set with kscreen-doctor as System Settings would.
       #
       # The heaps of both halves of Wine are checked. WINEDEBUG=warn+heap
       # makes the Windows side's heap check itself and fill freed memory
@@ -381,17 +415,50 @@
       # on a failed or skipped test, a test that ran nothing, a crash, and a
       # test still running after timeout seconds.
       mkWineTest = { name, wine, exe, test, display ? "x11", env ? { },
+                     screens ? { width = 1920; height = 1080; outputs = [ { scale = "1"; } ]; },
                      timeout ? 600, allowedErrors ? [ ] }:
         let
           inherit (pkgs) lib;
-          # weston has none of these optional protocols; KDE Plasma has
-          # some of them, and the driver logs the missing ones at start.
-          westonErrors = [
+          kde = pkgs.kdePackages;
+          wayland = display != "x11";
+          # The driver logs the optional protocols a compositor lacks at
+          # start: weston lacks all of them, KDE Plasma some, and KWin's
+          # virtual outputs, drawn without a GPU, have no dmabuf.
+          waylandErrors = [
             "err:waylanddrv:wayland_process_init Wayland compositor doesn't support"
           ];
-          allowed = allowedErrors ++ lib.optionals (display == "wayland") westonErrors;
+          allowed = allowedErrors ++ lib.optionals wayland waylandErrors;
           testEnv = lib.concatStringsSep " "
             (lib.mapAttrsToList (n: v: "${n}=${lib.escapeShellArg (toString v)}") env);
+
+          # KWin names its virtual outputs Virtual-0, Virtual-1, ...; the
+          # first is the primary.
+          outputNames = lib.imap0 (i: _: "Virtual-${toString i}") screens.outputs;
+          doctorArgs = lib.concatStringsSep " " (lib.zipListsWith (n: o:
+            "output.${n}.scale.${o.scale}"
+            + lib.optionalString (o ? position) " output.${n}.position.${o.position}")
+            outputNames screens.outputs);
+          expectedScales = lib.concatStrings (lib.zipListsWith (n: o: "${n} ${o.scale}\n")
+            outputNames screens.outputs);
+
+          kwin = pkgs.writeShellScript "run-kwin" ''
+            ${kde.kwin}/bin/kwin_wayland --virtual --no-lockscreen --no-global-shortcuts \
+              --no-kactivities --socket wayland-test \
+              --width ${toString screens.width} --height ${toString screens.height} \
+              --output-count ${toString (lib.length screens.outputs)} > kwin.log 2>&1 &
+            kwin=$!
+            for i in $(seq 200); do
+              [ -S $XDG_RUNTIME_DIR/wayland-test ] && break
+              sleep 0.1
+            done
+            export WAYLAND_DISPLAY=wayland-test
+            QT_QPA_PLATFORM=wayland ${kde.libkscreen}/bin/kscreen-doctor ${doctorArgs} \
+              > kscreen.log 2>&1
+            QT_QPA_PLATFORM=wayland ${kde.libkscreen}/bin/kscreen-doctor -o > outputs.log 2>&1
+            ${run}
+            kill $kwin || true
+            wait $kwin || true
+          '';
 
           run = pkgs.writeShellScript "run-wine-test" ''
             WINEDEBUG=-all ${wine}/bin/wineboot -i > wineboot.log 2>&1
@@ -404,9 +471,14 @@
             exit 0
           '';
         in
-        assert lib.elem display [ "x11" "wayland" ];
+        assert lib.elem display [ "x11" "weston" "kwin" ];
+        assert display == "kwin" || lib.length screens.outputs == 1;
         pkgs.runCommand "wine-test-${name}" {
-          nativeBuildInputs = [ pkgs.xvfb-run pkgs.weston ];
+          nativeBuildInputs = {
+            x11 = [ pkgs.xvfb-run ];
+            weston = [ pkgs.weston ];
+            kwin = [ pkgs.dbus ];
+          }.${display};
         } ''
           export HOME=$TMPDIR WINEPREFIX=$TMPDIR/prefix
           # No Mono or Gecko installers: there is no network to fetch them.
@@ -417,24 +489,34 @@
           export __EGL_VENDOR_LIBRARY_FILENAMES=${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json
           export LIBGL_ALWAYS_SOFTWARE=1
 
-          ${if display == "x11" then ''
-            xvfb-run -a -s "-screen 0 1920x1080x24" ${run}
-          '' else ''
+          ${lib.optionalString wayland ''
             # The Wayland driver is chosen when there is no X display.
             unset DISPLAY
             export XDG_RUNTIME_DIR=$TMPDIR/xdg
             mkdir -m 700 $XDG_RUNTIME_DIR
-            weston --backend=headless --renderer=pixman --socket=wayland-test \
-              --width=1920 --height=1080 --idle-time=0 > weston.log 2>&1 &
-            weston=$!
-            for i in $(seq 100); do
-              [ -S $XDG_RUNTIME_DIR/wayland-test ] && break
-              sleep 0.1
-            done
-            WAYLAND_DISPLAY=wayland-test ${run}
-            kill $weston || true
-            wait $weston || true
           ''}
+          ${{
+            x11 = ''
+              xvfb-run -a -s "-screen 0 ${toString screens.width}x${toString screens.height}x24" ${run}
+            '';
+            weston = ''
+              weston --backend=headless --renderer=pixman --socket=wayland-test \
+                --width=${toString screens.width} --height=${toString screens.height} \
+                --idle-time=0 > weston.log 2>&1 &
+              weston=$!
+              for i in $(seq 100); do
+                [ -S $XDG_RUNTIME_DIR/wayland-test ] && break
+                sleep 0.1
+              done
+              WAYLAND_DISPLAY=wayland-test ${run}
+              kill $weston || true
+              wait $weston || true
+            '';
+            # KWin wants a session bus of its own.
+            kwin = ''
+              dbus-run-session --config-file=${pkgs.dbus}/share/dbus-1/session.conf -- ${kwin}
+            '';
+          }.${display}}
 
           # The test's own lines end in CRLF, Wine's debug lines in LF.
           tr -d '\r' < test.log > test.txt
@@ -454,10 +536,21 @@
           grep -E '^[0-9a-f]+:err:' test.txt \
             ${lib.concatMapStrings (e: "| grep -vF -e ${lib.escapeShellArg e} ") allowed}> errors.txt || true
           [ ! -s errors.txt ] || problems="$problems $(wc -l < errors.txt) err: lines in the log;"
+          ${lib.optionalString (display == "kwin") ''
+            # Each output's scale, as KWin has it after kscreen-doctor.
+            sed 's/\x1b\[[0-9;]*m//g' outputs.log \
+              | awk '/^Output:/ { name = $3 } /^\tScale:/ { print name, $2 }' \
+              | sort > scales.txt
+            if ! printf '%s' ${lib.escapeShellArg expectedScales} | sort | cmp -s - scales.txt; then
+              problems="$problems outputs not as asked;"
+            fi
+          ''}
 
           if [ -n "$problems" ]; then
             [ ! -s errors.txt ] || { echo "err: lines not allowed:"; cat errors.txt; }
-            [ ! -e weston.log ] || { echo "weston:"; tail -n 20 weston.log; }
+            for log in weston kwin kscreen outputs; do
+              [ ! -e $log.log ] || { echo "$log:"; tail -n 40 $log.log; }
+            done
             echo "${name}:$problems" >&2
             exit 1
           fi
@@ -492,7 +585,7 @@
     in
     {
       packages.${system} = {
-        inherit wine-base winewayland winex11 dxgi d3d11 win32u wine-base-patched pipeasio
+        inherit wine-base winewayland winex11 dxgi d3d11 win32u wineserver wine-base-patched pipeasio
           dxgi-tests;
 
         # Patched Wine (wine-base-patched, which is wine-base with its
@@ -562,8 +655,29 @@
           wine = self.packages.${system}.default;
           exe = "${dxgi-tests}/bin/dxgi_test.exe";
           test = "vdj_stress";
-          display = "wayland";
+          display = "weston";
           env.VDJ_STRESS_SECONDS = 120;
+        };
+        # The same on KWin, with the screens of a gig: the laptop's panel at
+        # scale 1.45 and the TV to its right at scale 2, with the Visuals
+        # window full screen on it. The TV is the panel's size, 2880x1800,
+        # not its own 3840x2160: KWin's virtual outputs are all one size.
+        stress-kwin = mkWineTest {
+          name = "stress-kwin";
+          wine = self.packages.${system}.default;
+          exe = "${dxgi-tests}/bin/dxgi_test.exe";
+          test = "vdj_stress";
+          display = "kwin";
+          screens = {
+            width = 2880;
+            height = 1800;
+            outputs = [
+              { scale = "1.45"; }
+              { scale = "2"; position = "1987,0"; }
+            ];
+          };
+          env.VDJ_STRESS_SECONDS = 120;
+          env.VDJ_STRESS_MONITORS = 2;
         };
         stress-x11 = mkWineTest {
           name = "stress-x11";
@@ -572,6 +686,55 @@
           test = "vdj_stress";
           env.VDJ_STRESS_SECONDS = 120;
         };
+
+        # wineserver when a process in a job and the thread waiting on the
+        # job's completion port die together. services.exe is that waiter
+        # and winedevice.exe is in its job. With wineserver stopped, the job's
+        # process is killed first and the waiter second, so wineserver handles
+        # the first death while the waiter's client is already gone. Without
+        # server-completion-dead-waiter.patch it then reads a freed object,
+        # which glibc's checks turn into a crash every time.
+        wineserver-job-kill = pkgs.runCommand "wine-test-wineserver-job-kill" {
+          nativeBuildInputs = [ pkgs.procps ];
+        } ''
+          wine=${self.packages.${system}.default}
+          export HOME=$TMPDIR WINEPREFIX=$TMPDIR/prefix
+          export WINEDLLOVERRIDES="mscoree,mshtml=" WINEDEBUG=-all
+          $wine/bin/wineboot -i > wineboot.log 2>&1
+          $wine/bin/wineserver -k || true
+          $wine/bin/wineserver -w
+
+          export LD_PRELOAD=${pkgs.glibc}/lib/libc_malloc_debug.so.0
+          export GLIBC_TUNABLES=glibc.malloc.check=3:glibc.malloc.perturb=165
+          $wine/bin/wineserver -p60
+          $wine/bin/wine cmd /c exit > start.log 2>&1
+          for _ in $(seq 100); do
+            pgrep -x winedevice.exe > /dev/null && break
+            sleep 0.1
+          done
+          sleep 2
+          server=$(pgrep -x wineserver)
+          services=$(pgrep -x services.exe)
+          devices=$(pgrep -x winedevice.exe)
+
+          kill -STOP $server
+          kill -KILL $devices
+          sleep 0.3
+          kill -KILL $services
+          sleep 0.3
+          kill -CONT $server
+          sleep 3
+
+          state=$(ps -o state= -p $server || true)
+          case "$state" in
+            ""|Z*)
+              echo "wineserver died when a job's process and its waiter were killed" >&2
+              exit 1
+              ;;
+          esac
+          $wine/bin/wineserver -k || true
+          echo "wineserver survived" > $out
+        '';
       };
     };
 }

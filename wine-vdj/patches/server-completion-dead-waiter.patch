@@ -1,0 +1,86 @@
+diff -urN a/server/completion.c b/server/completion.c
+--- a/server/completion.c	2026-11-22 13:39:47.771882134 +0100
++++ b/server/completion.c	2026-11-22 13:39:47.788388088 +0100
+@@ -206,19 +206,29 @@
+ static int completion_close_handle( struct object *obj, struct process *process, obj_handle_t handle )
+ {
+     struct completion *completion = (struct completion *)obj;
+-    struct completion_wait *wait, *wait_next;
++    struct completion_wait *wait;
++    struct list *entry;
+ 
+     if (completion->obj.handle_count != 1) return 1;
+ 
+-    LIST_FOR_EACH_ENTRY_SAFE( wait, wait_next, &completion->wait_queue, struct completion_wait, wait_queue_entry )
++    /* Waking a thread whose client has died kills it, which can free its wait
++     * and those of other threads, so hold on to this one and its thread and
++     * take the next one from the list as it is then. */
++    while ((entry = list_head( &completion->wait_queue )))
+     {
++        wait = LIST_ENTRY( entry, struct completion_wait, wait_queue_entry );
+         assert( wait->completion );
+         wait->completion = NULL;
+         list_remove( &wait->wait_queue_entry );
+         if (!wait->msg)
+         {
++            struct thread *thread = (struct thread *)grab_object( wait->thread );
++
++            grab_object( &wait->obj );
+             wake_up( &wait->obj, 0 );
+-            cleanup_thread_completion( wait->thread );
++            release_object( &wait->obj );
++            cleanup_thread_completion( thread );
++            release_object( thread );
+         }
+     }
+     signal_sync( completion->sync );
+@@ -234,7 +244,11 @@
+         close_handle( thread->process, thread->completion_wait->handle );
+         thread->completion_wait->handle = 0;
+     }
+-    if (thread->completion_wait->completion) list_remove( &thread->completion_wait->wait_queue_entry );
++    if (thread->completion_wait->completion)
++    {
++        list_remove( &thread->completion_wait->wait_queue_entry );
++        thread->completion_wait->completion = NULL;
++    }
+     release_object( &thread->completion_wait->obj );
+     thread->completion_wait = NULL;
+ }
+@@ -265,6 +279,7 @@
+ {
+     struct comp_msg *msg = mem_alloc( sizeof( *msg ) );
+     struct completion_wait *wait;
++    int restart;
+ 
+     if (!msg)
+         return;
+@@ -276,12 +291,24 @@
+ 
+     list_add_tail( &completion->queue, &msg->queue_entry );
+     completion->depth++;
+-    LIST_FOR_EACH_ENTRY( wait, &completion->wait_queue, struct completion_wait, wait_queue_entry )
++    /* Waking a thread whose client has died kills it. That takes its wait off
++     * the list and can free it, along with others if it was the last thread of
++     * a process in a job, so hold on to the wait and start over when it left. */
++    grab_object( completion );
++    do
+     {
+-        wake_up( &wait->obj, 1 );
+-        if (list_empty( &completion->queue )) return;
+-    }
++        restart = 0;
++        LIST_FOR_EACH_ENTRY( wait, &completion->wait_queue, struct completion_wait, wait_queue_entry )
++        {
++            grab_object( &wait->obj );
++            wake_up( &wait->obj, 1 );
++            restart = wait->completion != completion;
++            release_object( &wait->obj );
++            if (restart || list_empty( &completion->queue )) break;
++        }
++    } while (restart && !list_empty( &completion->queue ));
+     if (!list_empty( &completion->queue )) signal_sync( completion->sync );
++    release_object( completion );
+ }
+ 
+ /* create a completion */

@@ -89,7 +89,8 @@ Seven local patches plus one carried from wine-staging. All apply cleanly with
 ## Built per module
 
 These are not in the `patches` list. Each set is built into its one module
-(`winewayland.so`, `winex11.so`, `dxgi.dll`, `d3d11.dll`, `win32u.so`), which is then swapped into the full build, so
+(`winewayland.so`, `winex11.so`, `dxgi.dll`, `d3d11.dll`, `win32u.so`,
+`wineserver`), which is then swapped into the full build, so
 changing one does not rebuild all of Wine.
 
 The `virtualdj` command runs on the Wayland driver, and these patches are
@@ -311,22 +312,35 @@ tested, what is still open and what Wayland rules out is in
   stale read into a crash in `CreateDCW` when the first swapchain is
   released.
 
+- `server-completion-dead-waiter.patch` — `server/completion.c`. When a
+  completion port's message wakes a thread whose process has already died,
+  wineserver kills that thread on the spot, which frees the wait object
+  `add_completion` and `wake_up` are still using. It happens when a process
+  in a job and the thread waiting on the job's port die together, as
+  `winedevice.exe` and `services.exe` do when a prefix is killed. The wait
+  is now held across the wake-up and the list walked afresh once it has
+  changed. Stock Wine 11.21 has the same code; not filed yet. Covered by
+  the `wineserver-job-kill` check below.
+
 ## Tests
 
 These patches add tests and nothing else. They are built into the test
 executables (`dxgi-tests` in `flake.nix`), never into a DLL, so a test can be
 changed without rebuilding any part of Wine. `mkWineTest` runs one test file
 against the `wine-vdj` build in the Nix build sandbox: a new prefix, Mesa's
-software OpenGL, and Xvfb for the X11 driver or a headless weston for the
-Wayland driver, so no GPU, screen or sound device is touched. Both heaps
+software OpenGL, and Xvfb for the X11 driver or, for the Wayland driver, a
+headless weston or KWin's virtual outputs, so no GPU, screen or sound device
+is touched. Only KWin has more than one screen or a fractional scale; its
+outputs' scales and positions are set with `kscreen-doctor` and checked
+before the result counts. Both heaps
 are checked: `WINEDEBUG=warn+heap` fills the Windows side's freed memory
 with `0xfeeefeee`, and glibc's `libc_malloc_debug.so` checks the Linux
 side's, where the drivers allocate, and aborts when it finds it damaged. A
 check fails on a failed or skipped test, on a test that ran nothing, on a
 crash, on a test still running at its timeout, and on any `err:` line not
 allowed for it, since a read of freed memory often shows only there. On
-weston, the Wayland driver's start-up `err:` lines about optional
-protocols weston lacks are allowed.
+Wayland, the driver's start-up `err:` lines about optional protocols the
+compositor lacks are allowed.
 
 - `dxgi-tests-vdj.patch` — new `dlls/dxgi/tests/vdj.c`, `vdj_stress.c`,
   `Makefile.in`.
@@ -343,12 +357,38 @@ protocols weston lacks are allowed.
     popup (the Visuals picker), gives a child window a new swapchain,
     replaces the Visuals window while the video thread draws it, and
     hides it now and then, each new swapchain made before the old one
-    goes. It looks for crashes, heap damage and hangs (the video thread
-    stopping for 5 s) rather than for results. Run on Wayland, as
-    VirtualDJ is, and on X11 as a control:
-    `nix build path:/etc/nixos#checks.x86_64-linux.wine-vdj-stress-wayland`
-    (and `-stress-x11`). One output only: weston's headless backend has
-    no second screen for the TV.
+    goes. The skin covers the primary monitor's work area, which is how
+    VirtualDJ maximizes, and the process is per-monitor DPI aware, as
+    VirtualDJ's manifest says. With a second monitor, the Visuals window
+    is full screen on it and every other picker opens over it, and the
+    test checks that the Visuals window stays on that monitor. It looks
+    for crashes, heap damage and hangs (the video thread stopping for 5 s)
+    rather than for results. Run on Wayland, as VirtualDJ is, and on X11
+    as a control: `-stress-wayland` on weston, one screen;
+    `-stress-kwin` on KWin with the screens of a gig, the panel at scale
+    1.45 and the TV to its right at scale 2 (at the panel's 2880x1800,
+    since KWin's virtual outputs are all one size); `-stress-x11`. As in
+    `nix build path:/etc/nixos#checks.x86_64-linux.wine-vdj-stress-kwin`.
+
+`wineserver-job-kill` needs no test executable. With wineserver stopped, it
+kills `winedevice.exe` and then `services.exe`, which waits on their job's
+completion port, and checks that wineserver survives handling the two deaths
+in that order.
+
+`nix run path:/etc/nixos#wine-vdj-stress -- [seconds]` runs `vdj_stress.c` on
+the real desktop, GPUs and screens, in a prefix of its own. It takes over the
+screens. A guard records memory to a `.memory.csv` next to the log and stops
+the test when less than `VDJ_STRESS_MIN_AVAILABLE_MB` (8192) is available: an
+unguarded run filled all 30 GB in ten minutes, and the kernel killed KWin.
+That run's screen had locked and turned off: KWin holds a closed window's
+buffers until its close animation ends, which needs rendering, so the test's
+windows piled up (5.7 GB in a minute on a nested KWin with its outputs off,
+0.4 GB with them on, 1.7 GB with them off and close animations disabled). The
+command therefore holds a `kde-inhibit` for as long as it runs. It
+does not use `libc_malloc_debug.so`: with that loaded, NVIDIA's EGL aborts in
+a `realloc` during its own start-up (`realloc(): invalid old size`), in 27
+of 42 starts with it and in none of 45 without it. It uses glibc's tunables
+instead (no per-thread cache, no fast bins, freed memory poisoned).
 
 Delete a patch from `flake.nix`'s `patches` list once its fix lands in
 upstream Wine and the pinned `wine-src` moves past it.

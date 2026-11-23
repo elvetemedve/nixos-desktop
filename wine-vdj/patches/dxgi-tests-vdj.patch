@@ -201,8 +201,8 @@ diff -urN a/dlls/dxgi/tests/vdj.c b/dlls/dxgi/tests/vdj.c
 +}
 diff -urN a/dlls/dxgi/tests/vdj_stress.c b/dlls/dxgi/tests/vdj_stress.c
 --- a/dlls/dxgi/tests/vdj_stress.c	1970-01-01 01:00:00.000000000 +0100
-+++ b/dlls/dxgi/tests/vdj_stress.c	2026-11-21 14:12:27.978278482 +0100
-@@ -0,0 +1,452 @@
++++ b/dlls/dxgi/tests/vdj_stress.c	2026-11-21 15:41:42.084438338 +0100
+@@ -0,0 +1,551 @@
 +/*
 + * A load like VirtualDJ's, for a minute or more: two D3D11 devices, each
 + * drawn and presented from a thread of its own, sharing a texture, while
@@ -211,6 +211,12 @@ diff -urN a/dlls/dxgi/tests/vdj_stress.c b/dlls/dxgi/tests/vdj_stress.c
 + * API returns: crashes, heap damage and hangs. Run it with
 + * WINEDEBUG=warn+heap and with glibc's malloc checks, and look for err:
 + * lines as well as test failures. VDJ_STRESS_SECONDS sets how long it runs.
++ *
++ * The skin covers the primary monitor's work area, which is how VirtualDJ
++ * maximizes it. With a second monitor, the Visuals window covers that one,
++ * full screen, as VirtualDJ's video output on a TV does, and every other
++ * Visuals picker opens over it. VDJ_STRESS_MONITORS, when set, is the
++ * number of monitors the test expects to find.
 + *
 + * This library is free software; you can redistribute it and/or
 + * modify it under the terms of the GNU Lesser General Public
@@ -269,6 +275,50 @@ diff -urN a/dlls/dxgi/tests/vdj_stress.c b/dlls/dxgi/tests/vdj_stress.c
 +    LONG video_failures;
 +    DWORD video_tick;
 +};
++
++/* Where the windows go. */
++struct layout
++{
++    unsigned int count;
++    RECT work;
++    HMONITOR tv_monitor;
++    RECT tv;
++};
++
++static BOOL CALLBACK add_monitor(HMONITOR monitor, HDC hdc, RECT *rect, LPARAM lparam)
++{
++    struct layout *layout = (struct layout *)lparam;
++    MONITORINFOEXA info;
++
++    info.cbSize = sizeof(info);
++    if (!GetMonitorInfoA(monitor, (MONITORINFO *)&info))
++        return TRUE;
++
++    trace("Monitor %s at %s, work area %s%s.\n", info.szDevice, wine_dbgstr_rect(&info.rcMonitor),
++            wine_dbgstr_rect(&info.rcWork), info.dwFlags & MONITORINFOF_PRIMARY ? ", primary" : "");
++    ++layout->count;
++    if (info.dwFlags & MONITORINFOF_PRIMARY)
++        layout->work = info.rcWork;
++    else if (!layout->tv_monitor)
++    {
++        layout->tv_monitor = monitor;
++        layout->tv = info.rcMonitor;
++    }
++    return TRUE;
++}
++
++static void get_layout(struct layout *layout)
++{
++    const char *expected;
++
++    memset(layout, 0, sizeof(*layout));
++    SetRect(&layout->work, 0, 0, 960, 540);
++    EnumDisplayMonitors(NULL, NULL, add_monitor, (LPARAM)layout);
++
++    if ((expected = getenv("VDJ_STRESS_MONITORS")))
++        ok(layout->count == atoi(expected), "Found %u monitors, expected %s.\n",
++                layout->count, expected);
++}
 +
 +static ID3D11Device *create_device(ID3D11DeviceContext **context)
 +{
@@ -336,6 +386,21 @@ diff -urN a/dlls/dxgi/tests/vdj_stress.c b/dlls/dxgi/tests/vdj_stress.c
 +    }
 +
 +    return TRUE;
++}
++
++static BOOL create_rect_window(struct window *w, ID3D11Device *device, HWND parent, DWORD style,
++        const RECT *rect)
++{
++    return create_window(w, device, parent, style, rect->left, rect->top,
++            rect->right - rect->left, rect->bottom - rect->top);
++}
++
++/* A window that covers a monitor, and has no caption, is full screen. */
++static BOOL create_visuals(struct window *w, ID3D11Device *device, const struct layout *layout)
++{
++    if (layout->tv_monitor)
++        return create_rect_window(w, device, NULL, WS_POPUP | WS_VISIBLE, &layout->tv);
++    return create_window(w, device, NULL, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 100, 640, 360);
 +}
 +
 +static void destroy_window(struct window *w)
@@ -475,12 +540,13 @@ diff -urN a/dlls/dxgi/tests/vdj_stress.c b/dlls/dxgi/tests/vdj_stress.c
 +
 +static void test_stress(void)
 +{
-+    unsigned int frame, picker_hidden_frames = 0, visuals_hidden_frames = 0;
-+    unsigned int pickers = 0, previews = 0, visuals = 0;
++    unsigned int frame, picker_hidden_frames = 0, visuals_hidden_frames = 0, visuals_shown = 0;
++    unsigned int pickers = 0, previews = 0, visuals = 0, visuals_checks = 0;
 +    struct window skin, picker = {0}, preview = {0}, new_window;
-+    LONG skin_failures = 0, popup_failures = 0;
++    LONG skin_failures = 0, popup_failures = 0, visuals_misplaced = 0;
 +    DWORD start, duration, last_check;
 +    struct stress s = {0};
++    struct layout layout;
 +    IDXGIOutput *output;
 +    const char *seconds;
 +    HANDLE thread;
@@ -488,6 +554,7 @@ diff -urN a/dlls/dxgi/tests/vdj_stress.c b/dlls/dxgi/tests/vdj_stress.c
 +    HRESULT hr;
 +
 +    duration = ((seconds = getenv("VDJ_STRESS_SECONDS")) ? atoi(seconds) : 60) * 1000;
++    get_layout(&layout);
 +
 +    if (!(s.skin_device = create_device(&s.skin_context))
 +            || !(s.video_device = create_device(&s.video_context)))
@@ -501,10 +568,9 @@ diff -urN a/dlls/dxgi/tests/vdj_stress.c b/dlls/dxgi/tests/vdj_stress.c
 +        return;
 +    }
 +
-+    ok(create_window(&skin, s.skin_device, NULL, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 960, 540),
-+            "Failed to create the skin window.\n");
-+    ok(create_window(&s.visuals, s.video_device, NULL, WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-+            200, 100, 640, 360), "Failed to create the Visuals window.\n");
++    ok(create_rect_window(&skin, s.skin_device, NULL, WS_POPUP | WS_MINIMIZEBOX | WS_VISIBLE,
++            &layout.work), "Failed to create the skin window.\n");
++    ok(create_visuals(&s.visuals, s.video_device, &layout), "Failed to create the Visuals window.\n");
 +    if (!skin.swapchain || !s.visuals.swapchain || !create_shared_texture(&s))
 +        return;
 +
@@ -539,15 +605,18 @@ diff -urN a/dlls/dxgi/tests/vdj_stress.c b/dlls/dxgi/tests/vdj_stress.c
 +                    "Picker", frame, &popup_failures);
 +
 +        /* The Visuals picker opens, and when it closes it is hidden first and
-+         * still drawn for a few frames. */
++         * still drawn for a few frames. It is owned by the skin, but every
++         * other one opens over the Visuals window on the TV. */
 +        if (picker_hidden_frames && !--picker_hidden_frames)
 +            destroy_window(&picker);
 +        else if (frame % 45 == 0)
 +        {
 +            if (!picker.swapchain)
 +            {
++                const RECT *over = pickers % 2 && layout.tv_monitor ? &layout.tv : &layout.work;
++
 +                if (create_window(&picker, s.skin_device, skin.window, WS_POPUP | WS_VISIBLE,
-+                        300, 200, 480, 270))
++                        over->left + 300, over->top + 200, 480, 270))
 +                    ++pickers;
 +            }
 +            else if (!picker_hidden_frames)
@@ -569,8 +638,7 @@ diff -urN a/dlls/dxgi/tests/vdj_stress.c b/dlls/dxgi/tests/vdj_stress.c
 +        }
 +
 +        /* The Visuals window is replaced while the video thread draws it. */
-+        if (frame % 150 == 75 && create_window(&new_window, s.video_device, NULL,
-+                WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 100, 640, 360))
++        if (frame % 150 == 75 && create_visuals(&new_window, s.video_device, &layout))
 +        {
 +            struct window old;
 +
@@ -580,13 +648,33 @@ diff -urN a/dlls/dxgi/tests/vdj_stress.c b/dlls/dxgi/tests/vdj_stress.c
 +            LeaveCriticalSection(&s.visuals_cs);
 +            destroy_window(&old);
 +            ++visuals;
++            visuals_shown = frame;
++            visuals_hidden_frames = 0;
 +        }
 +
 +        /* And hidden for a second now and then, still drawn. */
 +        if (visuals_hidden_frames && !--visuals_hidden_frames)
++        {
 +            ShowWindow(s.visuals.window, SW_SHOWNOACTIVATE);
++            visuals_shown = frame;
++        }
 +        else if (frame % 100 == 50 && !visuals_hidden_frames)
 +        {
++            /* The Wayland driver moves a window to the monitor of the output
++             * the compositor shows it on, so after half a second on screen
++             * the Visuals window must still cover the TV. */
++            if (layout.tv_monitor && frame - visuals_shown >= 30)
++            {
++                RECT rect;
++
++                ++visuals_checks;
++                GetWindowRect(s.visuals.window, &rect);
++                if ((MonitorFromWindow(s.visuals.window, MONITOR_DEFAULTTONULL) != layout.tv_monitor
++                        || !EqualRect(&rect, &layout.tv))
++                        && ++visuals_misplaced <= MAX_REPORTS)
++                    ok(0, "Frame %u: the Visuals window is at %s, not on the TV at %s.\n",
++                            frame, wine_dbgstr_rect(&rect), wine_dbgstr_rect(&layout.tv));
++            }
 +            ShowWindow(s.visuals.window, SW_HIDE);
 +            visuals_hidden_frames = 60;
 +        }
@@ -612,13 +700,20 @@ diff -urN a/dlls/dxgi/tests/vdj_stress.c b/dlls/dxgi/tests/vdj_stress.c
 +        CloseHandle(thread);
 +    DeleteCriticalSection(&s.visuals_cs);
 +
-+    trace("%u skin frames and %ld video frames in %lu ms; %u pickers, %u previews, %u Visuals windows.\n",
-+            frame, s.video_frames, GetTickCount() - start, pickers, previews, visuals);
++    trace("%u skin frames and %ld video frames in %lu ms; %u pickers, %u previews, %u Visuals windows"
++            ", %u checks that they are on the TV.\n", frame, s.video_frames, GetTickCount() - start,
++            pickers, previews, visuals, visuals_checks);
 +    ok(frame > 0, "The skin made no frames.\n");
 +    ok(s.video_frames > 0, "The video thread made no frames.\n");
 +    ok(!skin_failures, "%ld skin frames failed.\n", skin_failures);
 +    ok(!popup_failures, "%ld picker or preview frames failed.\n", popup_failures);
 +    ok(!s.video_failures, "%ld video frames failed.\n", s.video_failures);
++    if (layout.tv_monitor)
++    {
++        ok(visuals_checks > 0, "The Visuals window's place was never checked.\n");
++        ok(!visuals_misplaced, "The Visuals window was off the TV %ld times out of %u.\n",
++                visuals_misplaced, visuals_checks);
++    }
 +
 +    if (picker.swapchain)
 +        destroy_window(&picker);
@@ -650,6 +745,10 @@ diff -urN a/dlls/dxgi/tests/vdj_stress.c b/dlls/dxgi/tests/vdj_stress.c
 +        win_skip("D3D11 is not available.\n");
 +        return;
 +    }
++
++    /* As VirtualDJ's manifest declares. */
++    ok(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2),
++            "Failed to make the process per-monitor DPI aware, error %lu.\n", GetLastError());
 +
 +    test_stress();
 +
