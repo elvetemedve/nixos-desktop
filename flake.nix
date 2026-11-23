@@ -104,6 +104,13 @@
       wine-vdj-wineserver-job-kill = wine-vdj.checks.x86_64-linux.wineserver-job-kill;
     };
 
+    # Logs VirtualDJ's memory and GPU buffers during a real session, reading
+    # only /proc at idle priority. Start it before or after VirtualDJ.
+    #   nix run path:/etc/nixos#vdj-memory-log -- [seconds between samples]
+    packages.x86_64-linux.vdj-memory-log =
+      nixpkgs.legacyPackages.x86_64-linux.writers.writePython3Bin
+        "vdj-memory-log" { } (builtins.readFile ./modules/virtualdj/memory-log.py);
+
     # The same stress test (wine-vdj's vdj_stress.c) on this desktop: its
     # GPUs, KWin and screens, which the checks above cannot have, with Wine's
     # and glibc's heap checks and a guard that stops it before memory runs
