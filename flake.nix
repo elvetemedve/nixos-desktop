@@ -111,6 +111,36 @@
       nixpkgs.legacyPackages.x86_64-linux.writers.writePython3Bin
         "vdj-memory-log" { } (builtins.readFile ./modules/virtualdj/memory-log.py);
 
+    # Times every VirtualDJ Visuals shader on this machine's GPU, off screen and
+    # through VirtualDJ's Wine, and writes statistics to a folder in ~/Documents.
+    # VirtualDJ must be closed. It changes nothing in VirtualDJ's files.
+    #   nix run path:/etc/nixos#vdj-shader-bench -- [--size 1920x1080]
+    packages.x86_64-linux.vdj-shader-bench = let
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      mingw = pkgs.pkgsCross.mingwW64;
+      exe = pkgs.runCommand "vdj-shader-bench-exe" {
+        nativeBuildInputs = [ mingw.buildPackages.gcc ];
+      } ''
+        mkdir -p $out
+        x86_64-w64-mingw32-gcc -O2 -Wall -static -L${mingw.windows.mcfgthreads}/lib \
+          -o $out/vdj-shader-bench.exe ${./modules/virtualdj/shader-bench/bench.c} \
+          -ld3d11 -luuid
+      '';
+      python = pkgs.python3.withPackages (ps: [ ps.pillow ]);
+    in pkgs.writeShellApplication {
+      name = "vdj-shader-bench";
+      runtimeInputs = [
+        wine-vdj.packages.x86_64-linux.default
+        pkgs.coreutils pkgs.systemd
+        pkgs.kdePackages.kde-cli-tools # kde-inhibit
+      ];
+      text = ''
+        export VDJ_BENCH_EXE=${exe}/vdj-shader-bench.exe
+        export VDJ_BENCH_GPU_REG=${./modules/virtualdj/gpu-pci-id.reg}
+        exec ${python}/bin/python3 -I ${./modules/virtualdj/shader-bench/run.py} --size "''${VDJ_BENCH_SIZE:-1920x1080}" "$@"
+      '';
+    };
+
     # The same stress test (wine-vdj's vdj_stress.c) on this desktop: its
     # GPUs, KWin and screens, which the checks above cannot have, with Wine's
     # and glibc's heap checks and a guard that stops it before memory runs

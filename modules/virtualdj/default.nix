@@ -78,6 +78,11 @@ let
       ""
     ]));
 
+  # Builds "Live Scroll", the built-in "for Live" video skin with its
+  # artist/title lines scrolling instead of cut off; see its docstring.
+  liveScrollSkin = pkgs.writers.writePython3Bin "vdj-live-scroll-skin" { }
+    (builtins.readFile ./live-scroll-skin.py);
+
   # Microsoft's real HLSL compiler, to replace Wine's builtin d3dcompiler_47.
   #
   # VirtualDJ compiles its "source only" visuals through D3DCompile on every
@@ -309,6 +314,22 @@ Start VirtualDJ anyway?"; then
           { mkdir -p "$home/Pads" &&
             cp -f --no-preserve=mode ${phrasesPadPage} "$home/Pads/phrases.xml"; } ||
             echo "virtualdj: could not install the phrases pad page into $home/Pads" >&2
+        fi
+      done
+
+      # The "Live Scroll" video skin (liveScrollSkin above), for the Visuals
+      # window. Into every data directory too, since VideoSkins lives there
+      # as well -- but only where it is missing, so the skin VirtualDJ has
+      # selected does not change under it when an update changes "for Live".
+      # Delete the zip to rebuild it from the installed version. Not fatal,
+      # for the same reasons as the pad page.
+      vdjExe="${prefix}/drive_c/Program Files/VirtualDJ/virtualdj.exe"
+      for home in "$homeFolder" "${prefix}/drive_c/users/${username}/AppData/Local/VirtualDJ"; do
+        skin="$home/VideoSkins/Live Scroll.zip"
+        if [ -d "$home" ] && [ ! -e "$skin" ]; then
+          { mkdir -p "$home/VideoSkins" &&
+            ${liveScrollSkin}/bin/vdj-live-scroll-skin "$vdjExe" "$skin"; } ||
+            echo "virtualdj: could not install the Live Scroll video skin into $home/VideoSkins" >&2
         fi
       done
 
