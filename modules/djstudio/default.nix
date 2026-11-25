@@ -6,6 +6,7 @@
 # `djstudio-install <file.exe>`.
 #
 #   djstudio                  start DJ.Studio (or hand it a djstudio:// link)
+#   djstudio --offline        start it with no network, in its offline mode
 #   djstudio-install <exe>    install or update it
 #   djstudio-phrases ...      export its phrase analysis to VirtualDJ
 #
@@ -76,8 +77,40 @@ let
 
   djstudio = pkgs.writeShellApplication {
     name = "djstudio";
-    runtimeInputs = [ pkgs.procps ];
+    runtimeInputs = [ pkgs.procps pkgs.util-linux pkgs.iproute2 pkgs.libnotify ];
     text = ''
+      # --offline: DJ.Studio with no network at all, so it starts in its
+      # offline mode, on the interface it keeps a copy of, even while the
+      # machine is online. It goes into offline mode only when Windows (here,
+      # Wine's network list) says no network is up. With a network up but
+      # its servers unreachable -- e.g. blocked by OpenSnitch -- it waits on
+      # them and shows an empty window instead.
+      #
+      # The rest of this script runs again, whole, in a network namespace of
+      # its own with only loopback up. Whole, because Wine opens sockets in
+      # wineserver, not in the app: the wineserver has to start in there,
+      # so the regedit runs below must not start one outside first. The
+      # namespace needs a user namespace to be created unprivileged; the
+      # capabilities that come with it are used for bringing loopback up and
+      # then dropped.
+      #
+      # A running DJ.Studio has its wineserver, network and all, so starting
+      # offline then would only bring that window forward; refused instead.
+      if [ "''${1:-}" = "--offline" ]; then
+        shift
+        if pgrep -if '${runningPattern}' >/dev/null; then
+          msg="DJ.Studio is already running. Quit it first to start it offline."
+          echo "djstudio: $msg" >&2
+          notify-send --app-name=DJ.Studio --icon=djstudio "DJ.Studio" "$msg" || true
+          exit 1
+        fi
+        # shellcheck disable=SC2016
+        exec unshare --user --map-current-user --net --keep-caps -- \
+          ${pkgs.runtimeShell} -c \
+            'ip link set lo up && exec setpriv --inh-caps=-all --ambient-caps=-all -- "$@"' \
+            djstudio-offline "$0" "$@"
+      fi
+
       export WINEPREFIX=${prefix}
 
       # fixme-all rather than -all: -all also silences the err channel,
@@ -258,6 +291,12 @@ let
     # WM_CLASS of the main window, so the shell ties the running window to
     # this entry instead of showing a second, generic one.
     startupWMClass = "dj.studio.exe";
+
+    # In the entry's right-click menu.
+    actions.offline = {
+      name = "Start Offline";
+      exec = "${djstudio}/bin/djstudio --offline";
+    };
   };
 in
 {
