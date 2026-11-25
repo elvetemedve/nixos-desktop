@@ -16,6 +16,7 @@
     ../../modules/gaming.nix
     ../../modules/webserver.nix
     ../../modules/security.nix
+    ../../modules/opensnitch.nix
     ../../modules/system.nix
     ../../modules/plasma.nix
     ../../modules/cosmic.nix
