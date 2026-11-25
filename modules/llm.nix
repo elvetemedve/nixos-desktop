@@ -200,7 +200,8 @@ let
   # leaves most of the local context window for code. Its built-in llama.cpp
   # provider is enabled by LLAMA_BASE_URL and picks up the model and its context
   # window from the router. Pi itself is updated through nixpkgs, so its pi.dev
-  # version check is turned off.
+  # version check is turned off. Under Wayland Pi copies and pastes (text and
+  # images) by running wl-copy and wl-paste, so wl-clipboard is on its PATH too.
   pi = pkgs.symlinkJoin {
     name = "pi-coding-agent-${pkgs.pi-coding-agent.version}";
     paths = [ pkgs.pi-coding-agent ];
@@ -209,7 +210,7 @@ let
       wrapProgram $out/bin/pi \
         --set-default LLAMA_BASE_URL http://127.0.0.1:${toString port} \
         --set-default PI_SKIP_VERSION_CHECK 1 \
-        --suffix PATH : ${pkgs.lib.makeBinPath piTools}
+        --suffix PATH : ${pkgs.lib.makeBinPath (piTools ++ [ pkgs.wl-clipboard ])}
     '';
     inherit (pkgs.pi-coding-agent) meta;
   };
