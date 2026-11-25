@@ -90,7 +90,7 @@ Seven local patches plus one carried from wine-staging. All apply cleanly with
 
 These are not in the `patches` list. Each set is built into its one module
 (`winewayland.so`, `winex11.so`, `dxgi.dll`, `d3d11.dll`, `win32u.so`,
-`wineserver`), which is then swapped into the full build, so
+`wineserver`, `ws2_32.dll`), which is then swapped into the full build, so
 changing one does not rebuild all of Wine.
 
 The `virtualdj` command runs on the Wayland driver, and these patches are
@@ -250,6 +250,23 @@ tested, what is still open and what Wayland rules out is in
   minimizes them). From then on the main screen stayed black. Affects the
   X11 driver only, so DJ.Studio, not the `virtualdj` command. Not filed
   upstream yet.
+
+- `ws2_32-nla-network-list.patch` — `dlls/ws2_32/protocol.c`. Answers
+  `WSALookupServiceBegin/Next/End` for the Network Location Awareness
+  namespace (`NS_NLA`), the list of networks the machine is on. Wine 11.21
+  stubs all three, and Chromium (so every Electron app) reads a failed
+  `WSALookupServiceBegin` as "online", so `navigator.onLine` and Electron's
+  `net.isOnline()` were always true. DJ.Studio loads its interface from its
+  servers when online and from a cached copy when offline. With the network
+  off, it took the online path, failed, and left a window with no interface:
+  three loading dots, and menu actions like File > New did nothing. The
+  patch reports one network, named "Network", while a default route
+  (IPv4 or IPv6) goes out through an interface that is up and not loopback,
+  and none otherwise. So Docker bridges, which are up but carry no default
+  route, do not count. Wine's address-change notification, which Chromium
+  re-checks on, already works. Names, GUIDs, other namespaces and the
+  queries `WSALookupServiceBegin` is given are not looked at; other lookups
+  stay stubs. Not filed upstream yet.
 
 - `win32u-monitor-device-string.patch` — `dlls/win32u/sysparams.c`.
   `EnumDisplayDevices` gives a monitor's EDID display name as its

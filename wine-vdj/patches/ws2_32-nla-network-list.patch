@@ -1,0 +1,225 @@
+--- a/dlls/ws2_32/protocol.c	2026-11-25 22:16:36.195971668 +0100
++++ b/dlls/ws2_32/protocol.c	2026-11-25 22:17:09.686882612 +0100
+@@ -23,6 +23,8 @@
+  */
+ 
+ #include "ws2_32_private.h"
++#include "netioapi.h"
++#include "wine/list.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(winsock);
+ WINE_DECLARE_DEBUG_CHANNEL(winediag);
+@@ -2127,11 +2129,158 @@
+ }
+ 
+ 
++/* Network Location Awareness lookups (NS_NLA): the networks the machine is
++ * connected to. Applications use them to tell whether the machine is online;
++ * Chromium, for one, takes a lookup that fails to start as "online" and one
++ * that returns nothing as "offline". Without network names or GUIDs to give,
++ * one network is reported while a default route goes out through an
++ * interface that is up, and none otherwise. */
++struct nla_lookup
++{
++    struct list entry;
++    BOOL pending;   /* the network is still to be returned */
++};
++
++static struct list nla_lookups = LIST_INIT( nla_lookups );
++static SRWLOCK nla_lock = SRWLOCK_INIT;
++
++static const WCHAR nla_nameW[] = L"Network";
++static const char nla_nameA[] = "Network";
++
++static BOOL nla_get_network( BOOL *found )
++{
++    MIB_IPFORWARD_TABLE2 *table;
++    ULONG i;
++
++    *found = FALSE;
++    if (GetIpForwardTable2( AF_UNSPEC, &table )) return FALSE;
++
++    for (i = 0; i < table->NumEntries && !*found; i++)
++    {
++        const MIB_IPFORWARD_ROW2 *route = &table->Table[i];
++        MIB_IF_ROW2 row;
++
++        if (route->DestinationPrefix.PrefixLength) continue;
++        if (route->InterfaceLuid.Info.IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
++
++        memset( &row, 0, sizeof(row) );
++        row.InterfaceLuid = route->InterfaceLuid;
++        if (GetIfEntry2( &row )) continue;
++        *found = row.OperStatus == IfOperStatusUp;
++    }
++    FreeMibTable( table );
++
++    TRACE( "network %s\n", *found ? "found" : "not found" );
++    return TRUE;
++}
++
++static int nla_begin( HANDLE *lookup )
++{
++    struct nla_lookup *nla;
++    BOOL found;
++
++    if (!lookup)
++    {
++        SetLastError( WSAEFAULT );
++        return -1;
++    }
++    if (!nla_get_network( &found ) || !(nla = malloc( sizeof(*nla) )))
++    {
++        SetLastError( WSA_NOT_ENOUGH_MEMORY );
++        return -1;
++    }
++    nla->pending = found;
++
++    AcquireSRWLockExclusive( &nla_lock );
++    list_add_tail( &nla_lookups, &nla->entry );
++    ReleaseSRWLockExclusive( &nla_lock );
++
++    *lookup = nla;
++    return 0;
++}
++
++/* The caller holds nla_lock. */
++static struct nla_lookup *nla_find( HANDLE lookup )
++{
++    struct nla_lookup *nla;
++
++    LIST_FOR_EACH_ENTRY( nla, &nla_lookups, struct nla_lookup, entry )
++        if (nla == lookup) return nla;
++    return NULL;
++}
++
++/* Returns FALSE when the handle is not an NLA lookup, leaving *ret alone. */
++static BOOL nla_next( HANDLE lookup, DWORD flags, DWORD *len, void *results, BOOL unicode, int *ret )
++{
++    DWORD name_size = 0, size;
++    struct nla_lookup *nla;
++
++    if (flags & LUP_RETURN_NAME) name_size = unicode ? sizeof(nla_nameW) : sizeof(nla_nameA);
++    size = (unicode ? sizeof(WSAQUERYSETW) : sizeof(WSAQUERYSETA)) + name_size;
++
++    AcquireSRWLockExclusive( &nla_lock );
++    if (!(nla = nla_find( lookup )))
++    {
++        ReleaseSRWLockExclusive( &nla_lock );
++        return FALSE;
++    }
++
++    *ret = -1;
++    if (!nla->pending)
++        SetLastError( WSA_E_NO_MORE );
++    else if (!len)
++        SetLastError( WSAEFAULT );
++    else if (*len < size || !results)
++    {
++        *len = size;
++        SetLastError( WSAEFAULT );
++    }
++    else
++    {
++        memset( results, 0, size );
++        if (unicode)
++        {
++            WSAQUERYSETW *set = results;
++
++            set->dwSize = sizeof(*set);
++            set->dwNameSpace = NS_NLA;
++            if (name_size)
++            {
++                set->lpszServiceInstanceName = (WCHAR *)(set + 1);
++                memcpy( set->lpszServiceInstanceName, nla_nameW, name_size );
++            }
++        }
++        else
++        {
++            WSAQUERYSETA *set = results;
++
++            set->dwSize = sizeof(*set);
++            set->dwNameSpace = NS_NLA;
++            if (name_size)
++            {
++                set->lpszServiceInstanceName = (char *)(set + 1);
++                memcpy( set->lpszServiceInstanceName, nla_nameA, name_size );
++            }
++        }
++        nla->pending = FALSE;
++        *ret = 0;
++    }
++    ReleaseSRWLockExclusive( &nla_lock );
++    return TRUE;
++}
++
++
+ /***********************************************************************
+  *      WSALookupServiceBeginA   (ws2_32.@)
+  */
+ int WINAPI WSALookupServiceBeginA( WSAQUERYSETA *query, DWORD flags, HANDLE *lookup )
+ {
++    if (query && query->dwNameSpace == NS_NLA)
++    {
++        TRACE( "(%p %#lx %p) NLA\n", query, flags, lookup );
++        return nla_begin( lookup );
++    }
++
+     FIXME( "(%p %#lx %p) Stub!\n", query, flags, lookup );
+     SetLastError( WSA_NOT_ENOUGH_MEMORY );
+     return -1;
+@@ -2143,6 +2292,12 @@
+  */
+ int WINAPI WSALookupServiceBeginW( WSAQUERYSETW *query, DWORD flags, HANDLE *lookup )
+ {
++    if (query && query->dwNameSpace == NS_NLA)
++    {
++        TRACE( "(%p %#lx %p) NLA\n", query, flags, lookup );
++        return nla_begin( lookup );
++    }
++
+     FIXME( "(%p %#lx %p) Stub!\n", query, flags, lookup );
+     SetLastError( WSA_NOT_ENOUGH_MEMORY );
+     return -1;
+@@ -2154,6 +2309,19 @@
+  */
+ int WINAPI WSALookupServiceEnd( HANDLE lookup )
+ {
++    struct nla_lookup *nla;
++
++    AcquireSRWLockExclusive( &nla_lock );
++    if ((nla = nla_find( lookup ))) list_remove( &nla->entry );
++    ReleaseSRWLockExclusive( &nla_lock );
++
++    if (nla)
++    {
++        TRACE( "(%p) NLA\n", lookup );
++        free( nla );
++        return 0;
++    }
++
+     FIXME("(%p) Stub!\n", lookup );
+     return 0;
+ }
+@@ -2164,6 +2332,10 @@
+  */
+ int WINAPI WSALookupServiceNextA( HANDLE lookup, DWORD flags, DWORD *len, WSAQUERYSETA *results )
+ {
++    int ret;
++
++    if (nla_next( lookup, flags, len, results, FALSE, &ret )) return ret;
++
+     FIXME( "(%p %#lx %p %p) Stub!\n", lookup, flags, len, results );
+     SetLastError( WSA_E_NO_MORE );
+     return -1;
+@@ -2175,6 +2347,10 @@
+  */
+ int WINAPI WSALookupServiceNextW( HANDLE lookup, DWORD flags, DWORD *len, WSAQUERYSETW *results )
+ {
++    int ret;
++
++    if (nla_next( lookup, flags, len, results, TRUE, &ret )) return ret;
++
+     FIXME( "(%p %#lx %p %p) Stub!\n", lookup, flags, len, results );
+     SetLastError( WSA_E_NO_MORE );
+     return -1;

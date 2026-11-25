@@ -32,7 +32,9 @@
     (DJ.Studio's main screen went black after the screen was off) into
     winex11.so alone, and one which keeps wineserver from reading a freed
     object when a job's process and the thread waiting on its completion
-    port die together, into wineserver alone. All six are swapped into the
+    port die together, into wineserver alone, and one which answers network-list lookups, so
+    DJ.Studio can tell it is offline and use its cached interface, into
+    ws2_32.dll alone. All seven are swapped into the
     full build, so
     they do not need a full Wine rebuild of their own.
     `checks` runs tests of the calls VirtualDJ makes against this Wine, in
@@ -325,6 +327,38 @@
 
       # wine-base with winewayland.so, winex11.so, dxgi.dll, d3d11.dll,
       # win32u.so and wineserver replaced by the ones built above.
+      # And for ws2_32.dll, a PE module like dxgi.dll, in both its 64- and
+      # 32-bit builds.
+      ws2_32Patches = [
+        ./patches/ws2_32-nla-network-list.patch
+      ];
+
+      ws2_32 = wine-base.overrideAttrs (old: {
+        name = "wine-ws2_32-${wineVersion}";
+        patches = old.patches ++ ws2_32Patches;
+
+        buildPhase = ''
+          runHook preBuild
+          make -j$NIX_BUILD_CORES \
+            dlls/ws2_32/x86_64-windows/ws2_32.dll \
+            dlls/ws2_32/i386-windows/ws2_32.dll
+          runHook postBuild
+        '';
+
+        installPhase = ''
+          runHook preInstall
+          install -Dm644 dlls/ws2_32/x86_64-windows/ws2_32.dll \
+            $out/lib/wine/x86_64-windows/ws2_32.dll
+          install -Dm644 dlls/ws2_32/i386-windows/ws2_32.dll \
+            $out/lib/wine/i386-windows/ws2_32.dll
+          runHook postInstall
+        '';
+
+        postInstall = "";
+      });
+
+      # wine-base with winewayland.so, winex11.so, dxgi.dll, d3d11.dll,
+      # win32u.so and ws2_32.dll replaced by the ones built above.
       #
       # A symlink tree rather than a copy, except where Wine works out its
       # own location: the loader from /proc/self/exe and ntdll.so from the
@@ -555,7 +589,12 @@
             exit 1
           fi
           cp test.txt $out
-        '';
+  
+        for arch in x86_64-windows i386-windows; do
+          rm "$out/lib/wine/$arch/ws2_32.dll"
+          cp ${ws2_32}/lib/wine/$arch/ws2_32.dll "$out/lib/wine/$arch/ws2_32.dll"
+        done
+      '';
 
       # Built against wine-base's own winegcc/winebuild/widl, so bumping
       # wine-base above forces a pipeasio rebuild automatically.
@@ -585,7 +624,7 @@
     in
     {
       packages.${system} = {
-        inherit wine-base winewayland winex11 dxgi d3d11 win32u wineserver wine-base-patched pipeasio
+        inherit wine-base winewayland winex11 dxgi d3d11 win32u wineserver ws2_32 wine-base-patched pipeasio
           dxgi-tests;
 
         # Patched Wine (wine-base-patched, which is wine-base with its
