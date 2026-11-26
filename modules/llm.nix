@@ -271,9 +271,11 @@ in
     home.file.".agents/skills/reverse-engineer-anything".source =
       "${pkgs.rea}/lib/node_modules/rea-agents/skills/reverse-engineer-anything";
 
-    # Tool-use guidance for every Pi session, and the tool output cap.
+    # Tool-use guidance for every Pi session, the tool output cap, and the
+    # idle-suspend lock while Pi is working.
     home.file.".pi/agent/AGENTS.md".source = ./pi-agents.md;
     home.file.".pi/agent/extensions/output-cap.ts".source = ./pi-output-cap.ts;
+    home.file.".pi/agent/extensions/sleep-inhibit.ts".source = ./pi-sleep-inhibit.ts;
 
     # Pi's config files stay plain files rather than links into the store,
     # because Pi writes to them (/mcp, `pi mcp add`, its own settings). So only
