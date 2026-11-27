@@ -5,6 +5,7 @@
     inkscape # Vector graphics editor
     gimp # Graphics editor
     pinta # Simple raster graphics editor
+    vscode # Visual Studio Code
   ];
 
   programs.helix = {
