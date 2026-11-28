@@ -97,6 +97,19 @@
     #media-session.enable = true;
   };
 
+  # The Px7 S3 headphones listen for incoming connections only now and then
+  # while they are busy with the phone, so a connect attempt often failed
+  # with "Host is down" (HCI page timeout) after BlueZ's default 5.12 s.
+  hardware.bluetooth.settings = {
+    # How long to call a device before giving up, in 0.625 ms slots:
+    # 24576 = 15.36 s (default 8192 = 5.12 s). Kept under the applet's 25 s
+    # D-Bus timeout so a slow but successful connect isn't shown as failed.
+    BR.PageTimeout = 24576;
+    # Listen for incoming connections more often, so the headphones'
+    # own reconnect attempt at power-on reaches the laptop.
+    General.FastConnectable = true;
+  };
+
   security.sudo-rs.enable = true; # A memory safe implementation of sudo and su.
 
   # Enable touchpad support (enabled default in most desktopManager).
