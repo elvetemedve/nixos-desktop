@@ -1,7 +1,7 @@
 # Patches
 
-Seven local patches plus one carried from wine-staging. All apply cleanly with
-`patch -p1` against the pinned `wine-src` (currently Wine 11.21).
+Six local patches. All apply cleanly with `patch -p1` against the pinned
+`wine-src` (currently Wine 11.23).
 
 - `winealsa-midi-deviceinterface.patch` — `dlls/winealsa.drv/alsamidi.c`.
   Derives USB vid/pid/interface-number from the ALSA sequencer client and
@@ -31,14 +31,6 @@ Seven local patches plus one carried from wine-staging. All apply cleanly with
   advertise themselves as renameable, but `ISF_MyComputer_fnSetNameOf()` is
   a stub returning `E_FAIL`, so an actual rename just fails. Not filed
   upstream yet.
-
-- `0003-wined3d-fix-vk-swapchain-rendering-too-dark-by-suppo.patch` —
-  `dlls/wined3d/swapchain.c`, `dlls/wined3d/view.c`. Carried unmodified from
-  wine-staging's `wined3d_unorm_srgb` series: supports render target views
-  for swapchains with more than one back buffer, without which Vulkan
-  swapchain output renders too dark and VirtualDJ's skin shows UI glitches.
-  This build is `.full` rather than `.staging`, so the patch is carried here
-  instead of coming in with the Staging set.
 
 - `winex11-pinch-to-wheel.patch` — `dlls/winex11.drv/mouse.c`,
   `dlls/winex11.drv/x11drv.h`. Negotiates XInput 2.4 instead of 2.2, selects
@@ -71,26 +63,11 @@ Seven local patches plus one carried from wine-staging. All apply cleanly with
   also refuse user-initiated suspend), and one-shot calls without
   `ES_CONTINUOUS` are not forwarded. Not filed upstream yet.
 
-- `kernelbase-isenclavetypesupported.patch` — `dlls/kernelbase/memory.c`,
-  `dlls/kernelbase/kernelbase.spec`, `dlls/kernel32/kernel32.spec`,
-  `include/winbase.h`. Exports `IsEnclaveTypeSupported` from kernelbase (and
-  kernel32, forwarding to it), always answering FALSE with
-  `ERROR_NOT_SUPPORTED`, which is what Windows says on a machine without VBS
-  and the true answer under Wine. Wine lists the function only as a
-  commented-out stub, so it is missing from the exports entirely, and the
-  loader binds the import to a thunk that raises `EXCEPTION_WINE_STUB`
-  (0x80000100) when called. VirtualDJ 8.5.9729 calls
-  `IsEnclaveTypeSupported(ENCLAVE_TYPE_VBS)` on every start, to fill a
-  `vbs=yes|no` tag in the settings summary it builds next to `eqMode=`,
-  `stemsMode=` and `stemsFix=`, so without this it crashes within seconds of
-  launch, and its crash guard relaunches it in a loop. Still a stub in Wine
-  11.21. Not filed upstream yet.
-
 ## Built per module
 
 These are not in the `patches` list. Each set is built into its one module
 (`winewayland.so`, `winex11.so`, `dxgi.dll`, `d3d11.dll`, `win32u.so`,
-`wineserver`, `ws2_32.dll`), which is then swapped into the full build, so
+`wineserver`, `ws2_32.dll`, `wined3d.dll`), which is then swapped into the full build, so
 changing one does not rebuild all of Wine.
 
 The `virtualdj` command runs on the Wayland driver, and these patches are
@@ -225,7 +202,7 @@ tested, what is still open and what Wayland rules out is in
   compiles but has never been run, for lack of a touchscreen.
 
 - `dxgi-output-waitforvblank.patch` — `dlls/dxgi/output.c`. Implements
-  `IDXGIOutput::WaitForVBlank`, a stub returning `E_NOTIMPL` in Wine 11.21,
+  `IDXGIOutput::WaitForVBlank`, a stub returning `E_NOTIMPL` in Wine 11.23,
   by sleeping until the next multiple of the refresh period. VirtualDJ's
   frame limiter is built on it: it waits refresh rate / `skinFPS` vertical
   blanks before each frame and ignores the return value. With the stub the
@@ -253,7 +230,7 @@ tested, what is still open and what Wayland rules out is in
 
 - `ws2_32-nla-network-list.patch` — `dlls/ws2_32/protocol.c`. Answers
   `WSALookupServiceBegin/Next/End` for the Network Location Awareness
-  namespace (`NS_NLA`), the list of networks the machine is on. Wine 11.21
+  namespace (`NS_NLA`), the list of networks the machine is on. Wine 11.23
   stubs all three, and Chromium (so every Electron app) reads a failed
   `WSALookupServiceBegin` as "online", so `navigator.onLine` and Electron's
   `net.isOnline()` were always true. DJ.Studio loads its interface from its
@@ -270,7 +247,7 @@ tested, what is still open and what Wayland rules out is in
 
 - `win32u-monitor-device-string.patch` — `dlls/win32u/sysparams.c`.
   `EnumDisplayDevices` gives a monitor's EDID display name as its
-  `DeviceString` where it has one. Wine 11.21 gives "Generic Non-PnP
+  `DeviceString` where it has one. Wine 11.23 gives "Generic Non-PnP
   Monitor" for every monitor, and VirtualDJ shows that string to tell the
   screens apart. Applies under X11 and Wayland alike; on Wayland it needs
   `winewayland-monitor-edid.patch` to have a name to give.
@@ -289,7 +266,7 @@ tested, what is still open and what Wayland rules out is in
 - `dxgi-shared-handle.patch` — `dlls/dxgi/resource.c` — and
   `d3d11-shared-texture.patch` — `dlls/d3d11/texture.c`, `device.c`,
   `view.c`, `d3d11_private.h`. `IDXGIResource::GetSharedHandle` and
-  `ID3D11Device::OpenSharedResource`, both stubs in Wine 11.21, for two
+  `ID3D11Device::OpenSharedResource`, both stubs in Wine 11.23, for two
   devices of one process. VirtualDJ draws video on a device of its own and
   shares a texture with the skin's device to show it in the MASTER VIDEO
   box, which stayed empty. Wine cannot share a texture between devices, so
@@ -317,7 +294,7 @@ tested, what is still open and what Wayland rules out is in
 
 - `dxgi-swapchain-device-factory-output.patch` — `dlls/dxgi/device.c`.
   A D3D11 swapchain keeps the wined3d output of the window's monitor, and
-  Wine 11.21 looked it up through the factory the swapchain is made
+  Wine 11.23 looks it up through the factory the swapchain is made
   through, while the swapchain holds a reference only to the factory of its
   device's adapter. VirtualDJ makes its swapchains through a factory of its
   own and releases it straight away, which frees that factory's outputs;
@@ -336,8 +313,28 @@ tested, what is still open and what Wayland rules out is in
   in a job and the thread waiting on the job's port die together, as
   `winedevice.exe` and `services.exe` do when a prefix is killed. The wait
   is now held across the wake-up and the list walked afresh once it has
-  changed. Stock Wine 11.21 has the same code; not filed yet. Covered by
+  changed. Stock Wine 11.23 has the same code; not filed yet. Covered by
   the `wineserver-job-kill` check below.
+
+- `wined3d-swapchain-no-rotate.patch` — `dlls/wined3d/swapchain.c`, built
+  into `wined3d.dll` for x86_64 and i386. The `swapchain.c` half of
+  wine-staging's `wined3d_unorm_srgb` patch (Stian Low, for
+  [MR !10567](https://gitlab.winehq.org/wine/wine/-/merge_requests/10567)),
+  rebased onto 11.23: a present no longer rotates the back buffers, so a
+  swapchain with more than one keeps drawing into and presenting from
+  buffer 0, and on OpenGL `GL_FRAMEBUFFER_SRGB` is turned off before the
+  back buffer is blitted to the window. The other half, render target
+  views on such a swapchain, is upstream since 11.23, with one view per
+  back buffer picked by `current_buffer_index`; the index advances only
+  in the rotation skipped here, so it stays 0 and views stay on buffer 0.
+  Upstream 11.23 rotates, which is what a flip-model swapchain does on
+  Windows. Under it VirtualDJ's skin (two buffers,
+  `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`, as `vdj.c` below makes them; drawn
+  by wined3d's OpenGL renderer) showed corrupted, as it had on 11.21
+  without the staging patch, and with this patch it is fine again. Seen by
+  eye only, the checks below pass either way. The cause is assumed, not
+  traced: probably that VirtualDJ redraws only what changed, so each
+  rotated buffer holds only part of the frames. Not filed upstream.
 
 ## Tests
 

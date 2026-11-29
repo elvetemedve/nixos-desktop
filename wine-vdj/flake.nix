@@ -3,19 +3,15 @@
     Patched Wine + PipeASIO, built for running VirtualDJ with the
     AlphaTheta/Pioneer DDJ-FLX10 controller.
 
-    Eight Wine patches (dropped once merged upstream — see patches/README.md).
+    Six Wine patches (dropped once merged upstream — see patches/README.md).
     Three fix MIDI device identification and ASIO audio-endpoint
     identification, which VirtualDJ needs to auto-recognise the controller;
     the fourth fixes shell32 drive attributes, without which VirtualDJ's
-    Local Music → Drives folder lists nothing; the fifth is wine-staging's
-    wined3d swapchain fix, without which the skin renders too dark; the
-    sixth turns touchpad pinch into mouse-wheel notches, so pinch zooms
-    the waveforms and BPM editor; the seventh forwards VirtualDJ's
-    keep-the-display-on request to logind, so the screen does not lock
-    while a set is played from the controller alone; the eighth exports
-    kernel32's IsEnclaveTypeSupported, answering "not supported", which
-    VirtualDJ 8.5.9729+ calls on every start and which otherwise crashes it
-    on Wine's missing-import stub.
+    Local Music → Drives folder lists nothing; the fifth turns touchpad
+    pinch into mouse-wheel notches, so pinch zooms the waveforms and BPM
+    editor; the sixth forwards VirtualDJ's keep-the-display-on request to
+    logind, so the screen does not lock while a set is played from the
+    controller alone.
     Seventeen more patches, for the Wayland driver (touchpad scrolling and
     pinch, windows the application drags by itself, size rounding at
     fractional scales, popup placement, swaps on hidden windows,
@@ -34,8 +30,10 @@
     object when a job's process and the thread waiting on its completion
     port die together, into wineserver alone, and one which answers network-list lookups, so
     DJ.Studio can tell it is offline and use its cached interface, into
-    ws2_32.dll alone. All seven are swapped into the
-    full build, so
+    ws2_32.dll alone, and wine-staging's swapchain fix, rebased, which
+    keeps wined3d presenting from one back buffer (VirtualDJ's skin is
+    corrupted otherwise), into wined3d.dll alone. All eight are swapped
+    into the full build, so
     they do not need a full Wine rebuild of their own.
     `checks` runs tests of the calls VirtualDJ makes against this Wine, in
     the build sandbox (see patches/README.md, "Tests").
@@ -57,7 +55,7 @@
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
 
     wine-src = {
-      url = "github:wine-mirror/wine?ref=wine-11.21";
+      url = "github:wine-mirror/wine?ref=wine-11.23";
       flake = false;
     };
 
@@ -94,10 +92,8 @@
           ./patches/winmm-midiinmessage-deviceid.patch
           ./patches/mmdevapi-deviceinterface-path.patch
           ./patches/shell32-drive-canrename.patch
-          ./patches/0003-wined3d-fix-vk-swapchain-rendering-too-dark-by-suppo.patch
           ./patches/winex11-pinch-to-wheel.patch
           ./patches/ntdll-execution-state-idle-inhibit.patch
-          ./patches/kernelbase-isenclavetypesupported.patch
         ];
       });
 
@@ -355,9 +351,39 @@
         postInstall = "";
       });
 
+      # And for wined3d.dll, the same way as ws2_32.dll. The patch touches
+      # only its PE side, so wined3d.so stays wine-base's own.
+      wined3dPatches = [
+        ./patches/wined3d-swapchain-no-rotate.patch
+      ];
+
+      wined3d = wine-base.overrideAttrs (old: {
+        name = "wine-wined3d-${wineVersion}";
+        patches = old.patches ++ wined3dPatches;
+
+        buildPhase = ''
+          runHook preBuild
+          make -j$NIX_BUILD_CORES \
+            dlls/wined3d/x86_64-windows/wined3d.dll \
+            dlls/wined3d/i386-windows/wined3d.dll
+          runHook postBuild
+        '';
+
+        installPhase = ''
+          runHook preInstall
+          install -Dm644 dlls/wined3d/x86_64-windows/wined3d.dll \
+            $out/lib/wine/x86_64-windows/wined3d.dll
+          install -Dm644 dlls/wined3d/i386-windows/wined3d.dll \
+            $out/lib/wine/i386-windows/wined3d.dll
+          runHook postInstall
+        '';
+
+        postInstall = "";
+      });
+
       # wine-base with winewayland.so, winex11.so, dxgi.dll, d3d11.dll,
-      # win32u.so, wineserver and ws2_32.dll replaced by the ones built
-      # above.
+      # win32u.so, wineserver, ws2_32.dll and wined3d.dll replaced by the
+      # ones built above.
       #
       # A symlink tree rather than a copy, except where Wine works out its
       # own location: the loader from /proc/self/exe and ntdll.so from the
@@ -430,6 +456,9 @@
         for arch in x86_64-windows i386-windows; do
           rm "$out/lib/wine/$arch/ws2_32.dll"
           cp ${ws2_32}/lib/wine/$arch/ws2_32.dll "$out/lib/wine/$arch/ws2_32.dll"
+
+          rm "$out/lib/wine/$arch/wined3d.dll"
+          cp ${wined3d}/lib/wine/$arch/wined3d.dll "$out/lib/wine/$arch/wined3d.dll"
         done
       '';
 
@@ -623,7 +652,7 @@
     in
     {
       packages.${system} = {
-        inherit wine-base winewayland winex11 dxgi d3d11 win32u wineserver ws2_32 wine-base-patched pipeasio
+        inherit wine-base winewayland winex11 dxgi d3d11 win32u wineserver ws2_32 wined3d wine-base-patched pipeasio
           dxgi-tests;
 
         # Patched Wine (wine-base-patched, which is wine-base with its

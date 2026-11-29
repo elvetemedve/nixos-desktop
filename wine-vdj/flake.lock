@@ -43,16 +43,16 @@
     "wine-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1793393551,
-        "narHash": "sha256-kgcx5xSM9IFk7aSibePch0/YC8YNiWRPyGSL9mwKU4Y=",
+        "lastModified": 1795812350,
+        "narHash": "sha256-wXbHcbg6gArB9ZGz5fCuqstWlfru1FSH0g3FMRbTf/E=",
         "owner": "wine-mirror",
         "repo": "wine",
-        "rev": "2528aff26208257fdbf980666a4f0e66d47563ce",
+        "rev": "6a4bd25bb98dd0a840bef4a5ee8e8f4e07f3a987",
         "type": "github"
       },
       "original": {
         "owner": "wine-mirror",
-        "ref": "wine-11.21",
+        "ref": "wine-11.23",
         "repo": "wine",
         "type": "github"
       }

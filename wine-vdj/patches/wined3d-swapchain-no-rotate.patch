@@ -1,0 +1,47 @@
+wined3d: keep presenting from one back buffer, and blit it without sRGB.
+
+The swapchain.c half of wine-staging's wined3d_unorm_srgb patch
+"wined3d: fix vk swapchain rendering too dark by supporting rtvs for
+swapchain back_buffers > 1" (Stian Low, 2026-05-08), rebased onto
+Wine 11.23. Its view.c half, which let render target views be made on a
+swapchain with more than one back buffer, is upstream since 11.23 (with a
+view per back buffer, selected by current_buffer_index); with no
+rotation that index stays 0, so views and buffer 0 stay matched.
+
+--- a/dlls/wined3d/swapchain.c
++++ b/dlls/wined3d/swapchain.c
+@@ -665,8 +665,10 @@
+ 
+         wined3d_texture_load_location(back_buffer, 0, context, back_buffer->resource.draw_binding);
+ 
+-        swapchain_blit(swapchain, context, src_rect, dst_rect);
++        if (gl_info->supported[ARB_FRAMEBUFFER_SRGB])
++            gl_info->gl_ops.gl.p_glDisable(GL_FRAMEBUFFER_SRGB);
+ 
++        swapchain_blit(swapchain, context, src_rect, dst_rect);
+         if (swapchain->device->context_count > 1)
+         {
+             WARN_(d3d_perf)("Multiple contexts, calling glFinish() to enforce ordering.\n");
+@@ -680,7 +682,9 @@
+     if (context->d3d_info->fences)
+         wined3d_context_gl_submit_command_fence(context_gl);
+ 
+-    wined3d_swapchain_gl_rotate(swapchain, context);
++    /* Skip wined3d_swapchain_gl_rotate() to fix flickering for swapchain buffer_count > 1
++     * required for support of DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL 0x3
++     * https://gitlab.winehq.org/wine/wine/-/merge_requests/10567 */
+ 
+     TRACE("SwapBuffers called, Starting new frame\n");
+ 
+@@ -1314,8 +1318,9 @@
+         }
+     }
+ 
+-    wined3d_swapchain_vk_rotate(swapchain, context_vk);
+-
++    /* Skip wined3d_swapchain_vk_rotate() to fix flickering for swapchain buffer_count > 1
++     * required for support of DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL 0x3
++     * https://gitlab.winehq.org/wine/wine/-/merge_requests/10567 */
+     wined3d_texture_validate_location(swapchain->front_buffer, 0, WINED3D_LOCATION_DRAWABLE);
+     wined3d_texture_invalidate_location(swapchain->front_buffer, 0, ~WINED3D_LOCATION_DRAWABLE);
+ 
