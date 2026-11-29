@@ -325,8 +325,6 @@
         postInstall = "";
       });
 
-      # wine-base with winewayland.so, winex11.so, dxgi.dll, d3d11.dll,
-      # win32u.so and wineserver replaced by the ones built above.
       # And for ws2_32.dll, a PE module like dxgi.dll, in both its 64- and
       # 32-bit builds.
       ws2_32Patches = [
@@ -358,7 +356,8 @@
       });
 
       # wine-base with winewayland.so, winex11.so, dxgi.dll, d3d11.dll,
-      # win32u.so and ws2_32.dll replaced by the ones built above.
+      # win32u.so, wineserver and ws2_32.dll replaced by the ones built
+      # above.
       #
       # A symlink tree rather than a copy, except where Wine works out its
       # own location: the loader from /proc/self/exe and ntdll.so from the
@@ -427,6 +426,11 @@
 
         rm "$out/bin/wineserver"
         cp ${wineserver}/bin/wineserver "$out/bin/wineserver"
+
+        for arch in x86_64-windows i386-windows; do
+          rm "$out/lib/wine/$arch/ws2_32.dll"
+          cp ${ws2_32}/lib/wine/$arch/ws2_32.dll "$out/lib/wine/$arch/ws2_32.dll"
+        done
       '';
 
       # Runs one test file of a Wine test executable against a Wine build,
@@ -589,12 +593,7 @@
             exit 1
           fi
           cp test.txt $out
-  
-        for arch in x86_64-windows i386-windows; do
-          rm "$out/lib/wine/$arch/ws2_32.dll"
-          cp ${ws2_32}/lib/wine/$arch/ws2_32.dll "$out/lib/wine/$arch/ws2_32.dll"
-        done
-      '';
+        '';
 
       # Built against wine-base's own winegcc/winebuild/widl, so bumping
       # wine-base above forces a pipeasio rebuild automatically.
